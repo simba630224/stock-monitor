@@ -18,97 +18,166 @@ warnings.filterwarnings('ignore')
 st.set_page_config(page_title="行動隨身投資儀表板", layout="wide")
 
 # ==========================================
-# 🔒 權限驗證閘門
-# ==========================================
-def check_password():
-    if st.session_state.get("authenticated", False):
-        return True
-    correct_password = st.secrets.get("APP_PASSWORD", "19770614")
-    st.markdown("### 🔒 個人投資儀表板 (受保護存取)")
-    pwd_input = st.text_input("請輸入存取密碼：", type="password")
-    if st.button("🔑 登入"):
-        if pwd_input == correct_password:
-            st.session_state["authenticated"] = True
-            st.rerun()
-        else:
-            st.error("❌ 密碼錯誤！")
-    return False
-
-if not check_password(): st.stop()
-
-# ==========================================
-# 0. 輔助函式
+# 0. 輔助函式：強力防呆安全轉換與名稱格式化
 # ==========================================
 def safe_float(val):
     try:
-        if isinstance(val, str): val = re.sub(r'[^\d.-]', '', val)
+        if isinstance(val, str):
+            val = re.sub(r'[^\d.-]', '', val)
         return float(val) if pd.notna(val) and str(val).strip() != '' else 0.0
-    except: return 0.0
+    except:
+        return 0.0
 
 def format_display_name(name_raw, sym_raw):
+    """絕對乾淨的名稱格式化：防殺所有 nan 與空值"""
     sym = str(sym_raw).strip() if pd.notna(sym_raw) else ""
     if sym.lower() in ['nan', 'none', 'null', '']: sym = ""
+    
     name = str(name_raw).strip() if pd.notna(name_raw) else ""
     if name.lower() in ['nan', 'none', 'null', '']: name = ""
+    
     if name and sym: return f"{name} ({sym})"
     if not name and sym: return sym
     if name and not sym: return name
-    return "未知"
+    return "未知標的"
+
+def estimate_payment_date(ticker_str, market, ex_date_ts, official_pay_ts=None):
+    """
+    智慧推算與校準「現金股利發放日 (Payment Date)」：
+    1. 若 yfinance 官方 info/calendar 具有匹配的近期發放日，優先採用官方發放日。
+    2. 依據台股投信 ETF / 台股個股 / 美股 ETF 實務保管銀行撥款週期推算，遇週末自動順延至週一。
+    """
+    if official_pay_ts is not None:
+        try:
+            diff_days = (official_pay_ts - ex_date_ts).days
+            if 1 <= diff_days <= 65:
+                return official_pay_ts
+        except:
+            pass
+
+    clean_t = str(ticker_str).strip().upper().replace('.TWO', '').replace('.TW', '')
+    
+    if market == '美股':
+        bond_etfs_us = ['BND', 'BNDW', 'IEF', 'TLT', 'SGOV', 'SHY', 'AGG', 'LQD']
+        offset_days = 5 if clean_t in bond_etfs_us else 7
+    else:
+        if clean_t.startswith('00'):
+            offset_days = 26
+        elif clean_t == '2330':
+            offset_days = 26
+        else:
+            offset_days = 28
+
+    pay_dt = ex_date_ts + pd.Timedelta(days=offset_days)
+    if pay_dt.weekday() == 5:
+        pay_dt += pd.Timedelta(days=2)
+    elif pay_dt.weekday() == 6:
+        pay_dt += pd.Timedelta(days=1)
+        
+    return pay_dt.normalize()
 
 # ==========================================
-# 1. 資料庫連線
+# 1. 資料庫連線與安全快取模組
 # ==========================================
 conn = st.connection("gsheets", type=GSheetsConnection)
-TECHNICAL_DB_URL = "https://docs.google.com/spreadsheets/d/15F1CRaVUlgQpwbYqFQCwFiyCjmMksEBEd5CnIvF_zFs/edit?gid=0#gid=0"
+
+# 🛑 Technical_DB 網址
+TECHNICAL_DB_URL = "https://docs.google.com/spreadsheets/d/15F1CRaVUlgQpwbYqFQCwFiyCjmMksEBEd5CnIvF_zFs/edit?gid=0#gid=0" 
+
+# 🛑 每日快報 資料庫網址
+DAILY_REPORT_URL = "https://docs.google.com/spreadsheets/d/1StOQTEpoTNSLU140CnOeUO94m0dZ5imX4oH0wlqAQZw/export?format=csv&gid=1670790073"
+
+# 🛑 ETF 持股 資料庫網址
 ETF_DB_URL = "https://docs.google.com/spreadsheets/d/1_crBmjMxgm9qpYeycg_TnLStt3phN6vM4XILmD9x0Yc/edit"
+
 
 def fetch_and_clean_portfolio(worksheet_name, default_category):
     try:
         df = conn.read(worksheet=worksheet_name, ttl=0)
-        if df is None or df.empty: return pd.DataFrame()
+        if df is None or df.empty:
+            return pd.DataFrame()
+            
         df.columns = [str(c).strip() for c in df.columns]
         df = df.loc[:, ~df.columns.duplicated()]
+        
         col_map = {}
         for c in df.columns:
             cl = str(c).strip().lower()
-            if cl in ['ticker', 'symbol', '代號']: col_map[c] = 'Ticker'
-            elif cl in ['name', '名稱']: col_map[c] = '名稱'
-            elif cl in ['shares', '股數']: col_map[c] = 'Shares'
-            elif cl in ['出借', '複委託']: col_map[c] = '出借' if default_category == '台股' else '複委託'
-            elif cl in ['類別', '市場']: col_map[c] = '類別'
-            elif cl in ['策略', '短線']: col_map[c] = '策略'
+            if cl in ['ticker', 'symbol', '代號', '股票代號', '標的代號']: col_map[c] = 'Ticker'
+            elif cl in ['name', '名稱', '標的名稱', '股票名稱']: col_map[c] = '名稱'
+            elif cl in ['shares', '股數', '持有股數', '庫存', '數量']: col_map[c] = 'Shares'
+            elif cl in ['出借', '借券', '複委託']: col_map[c] = '出借' if default_category == '台股' else '複委託'
+            elif cl in ['類別', 'category', '分類', '市場']: col_map[c] = '類別'
+            elif cl in ['策略', '短線', '交易屬性']: col_map[c] = '策略'
+            
         df = df.rename(columns=col_map)
+        
+        if 'Ticker' not in df.columns and len(df.columns) > 0:
+            df = df.rename(columns={df.columns[0]: 'Ticker'})
+            
         if 'Ticker' in df.columns:
-            df['Ticker'] = df['Ticker'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
-            if default_category == '台股': df['Ticker'] = df['Ticker'].apply(lambda x: x.zfill(4) if x.isdigit() and len(x) < 4 else x)
-            df = df[~df['Ticker'].str.lower().isin(['nan', 'none', 'null', ''])]
-        else: return pd.DataFrame()
+            df['Ticker'] = df['Ticker'].astype(str).str.strip()
+            df['Ticker'] = df['Ticker'].str.replace(r'\.0$', '', regex=True)
+            if default_category == '台股':
+                df['Ticker'] = df['Ticker'].apply(lambda x: x.zfill(4) if x.isdigit() and len(x) < 4 else x)
+            df = df[~df['Ticker'].str.lower().isin(['nan', 'none', 'null', '<na>', ''])]
+        else:
+            return pd.DataFrame()
+            
         if '名稱' not in df.columns: df['名稱'] = ''
+        df['名稱'] = df['名稱'].astype(str).replace(['nan', 'None', 'NaN', 'null', '<NA>'], '')
+        
         if 'Shares' not in df.columns: df['Shares'] = 0.0
         df['Shares'] = pd.to_numeric(df['Shares'], errors='coerce').fillna(0.0)
+        
         if '策略' not in df.columns: df['策略'] = ''
+        df['策略'] = df['策略'].astype(str).replace(['nan', 'None', 'NaN', 'null', '<NA>'], '')
+        
         if default_category == '台股' and '出借' not in df.columns: df['出借'] = 0.0
         elif default_category == '美股' and '複委託' not in df.columns: df['複委託'] = 0.0
+        
         if '出借' in df.columns: df['出借'] = pd.to_numeric(df['出借'], errors='coerce').fillna(0.0)
         if '複委託' in df.columns: df['複委託'] = pd.to_numeric(df['複委託'], errors='coerce').fillna(0.0)
+        
         if '類別' not in df.columns: df['類別'] = default_category
+        
+        ordered_cols = ['Ticker', '名稱', 'Shares', '出借' if default_category=='台股' else '複委託', '類別', '策略']
+        df = df.reindex(columns=[c for c in ordered_cols if c in df.columns] + [c for c in df.columns if c not in ordered_cols])
         return df
-    except: return pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
 
-@st.cache_data(ttl=600)
-def get_tw_portfolio(): return fetch_and_clean_portfolio("TW_Portfolio", "台股")
-@st.cache_data(ttl=600)
-def get_us_portfolio(): return fetch_and_clean_portfolio("US_Portfolio", "美股")
+# Session State 綁定，保證手機端打字編輯不斷線
+if "tw_portfolio" not in st.session_state:
+    st.session_state.tw_portfolio = fetch_and_clean_portfolio("TW_Portfolio", "台股")
+    if st.session_state.tw_portfolio.empty:
+        st.session_state.tw_portfolio = pd.DataFrame(columns=["Ticker", "名稱", "Shares", "出借", "類別", "策略"])
 
-df_tw = get_tw_portfolio()
-df_us = get_us_portfolio()
+if "us_portfolio" not in st.session_state:
+    st.session_state.us_portfolio = fetch_and_clean_portfolio("US_Portfolio", "美股")
+    if st.session_state.us_portfolio.empty:
+        st.session_state.us_portfolio = pd.DataFrame(columns=["Ticker", "名稱", "Shares", "複委託", "類別", "策略"])
+
+df_tw = st.session_state.tw_portfolio
+df_us = st.session_state.us_portfolio
+
 PORTFOLIO_TW = df_tw.to_dict('records') if not df_tw.empty else []
 PORTFOLIO_US = df_us.to_dict('records') if not df_us.empty else []
 
 @st.cache_data(ttl=600)
 def load_technical_db():
+    db_url = TECHNICAL_DB_URL.strip() or st.secrets.get("TECHNICAL_DB_URL")
+    if db_url:
+        try:
+            df_db = conn.read(spreadsheet=db_url, ttl=600)
+            if df_db is not None and not df_db.empty:
+                df_db.columns = [str(c).strip() for c in df_db.columns]
+                return df_db
+        except Exception as e:
+            st.error(f"讀取 Technical_DB 失敗，請確認網址。({e})")
+            return pd.DataFrame()
     try:
-        df_db = conn.read(spreadsheet=TECHNICAL_DB_URL, ttl=600)
+        df_db = conn.read(worksheet="Technical_DB", ttl=600)
         if df_db is not None and not df_db.empty:
             df_db.columns = [str(c).strip() for c in df_db.columns]
             return df_db
@@ -117,30 +186,63 @@ def load_technical_db():
 
 @st.cache_data(ttl=600)
 def load_value_history():
-    try: return conn.read(worksheet="Value_History", ttl=600)
+    try:
+        return conn.read(worksheet="Value_History", ttl=600)
     except: return pd.DataFrame()
 
 @st.cache_data(ttl=600)
 def load_trading_journal():
-    try: return conn.read(worksheet="Trading_Journal", ttl=600)
+    try:
+        return conn.read(worksheet="Trading_Journal", ttl=600)
     except: return pd.DataFrame()
+
+@st.cache_data(ttl=900)
+def load_daily_report():
+    try:
+        now = datetime.now()
+        ws_current = f"Daily Report {now.strftime('%Y-%m')}"
+        ws_prev = f"Daily Report {(now.replace(day=1) - pd.Timedelta(days=1)).strftime('%Y-%m')}"
+        
+        df_list = []
+        for ws in [ws_current, ws_prev]:
+            try:
+                temp_df = conn.read(spreadsheet=DAILY_REPORT_URL, worksheet=ws, ttl=900)
+                if temp_df is not None and not temp_df.empty:
+                    df_list.append(temp_df)
+            except: pass
+                
+        if not df_list: return pd.DataFrame()
+            
+        df = pd.concat(df_list, ignore_index=True)
+        df.columns = [str(c).strip() for c in df.columns]
+        df = df.dropna(how='all').fillna("")
+        df = df.replace(['nan', 'NaN', 'None', '<NA>'], '')
+        return df
+    except Exception:
+        return pd.DataFrame()
 
 @st.cache_data(ttl=3600)
 def load_etf_holdings():
-    try:
-        now = datetime.now()
-        ws_current = f"{now.strftime('%Y_%m')}_Top20"
+    """跨月防禦：動態讀取 ETF 持股庫 (優先抓取當月 YYYY_MM_Top20，若月初尚未建立則抓上月)"""
+    now = datetime.now()
+    ws_current = f"{now.strftime('%Y_%m')}_Top20"
+    ws_prev = f"{(now.replace(day=1) - pd.Timedelta(days=1)).strftime('%Y_%m')}_Top20"
+    
+    for ws in [ws_current, ws_prev]:
+        csv_url = f"https://docs.google.com/spreadsheets/d/1_crBmjMxgm9qpYeycg_TnLStt3phN6vM4XILmD9x0Yc/gviz/tq?tqx=out:csv&sheet={ws}"
         try:
-            df = conn.read(spreadsheet=ETF_DB_URL, worksheet=ws_current, ttl=3600)
-            if df is not None and not df.empty:
-                df.columns = [str(c).strip() for c in df.columns]
-                return df.dropna(how='all')
-        except: pass
-        return pd.DataFrame()
-    except: return pd.DataFrame()
+            headers = {'User-Agent': 'Mozilla/5.0'}
+            resp = requests.get(csv_url, headers=headers, timeout=12)
+            if resp.status_code == 200 and 'html' not in resp.text[:100].lower():
+                df = pd.read_csv(io.StringIO(resp.text)).dropna(how='all')
+                if df is not None and not df.empty and len(df.columns) >= 3:
+                    return df
+        except Exception:
+            pass
+    return pd.DataFrame()
 
 # ==========================================
-# 2. 輕量行情抓取
+# 2. 輕量即時行情與線圖抓取 (含證交所官方 API 與 Yahoo 即時雙重校準)
 # ==========================================
 def get_yf_ticker_tw(ticker):
     ticker = str(ticker).strip().upper()
@@ -148,341 +250,1373 @@ def get_yf_ticker_tw(ticker):
     if ticker.endswith('B') or ticker.endswith('C') or ticker == '009815': return f"{ticker}.TWO"
     return f"{ticker}.TW"
 
-@st.cache_data(ttl=600)
-def get_basic_data(ticker):
-    try:
-        hist = yf.Ticker(ticker).history(period="1y")
-        if not hist.empty:
-            price = float(hist['Close'].dropna().iloc[-1])
-            div_2026 = float(hist['Dividends'][hist.index.year == 2026].sum()) if 'Dividends' in hist.columns else 0.0
-            div_1y = float(hist['Dividends'].sum()) if 'Dividends' in hist.columns else 0.0
-            return price, div_2026, div_1y
-    except: pass
-    return 0.0, 0.0, 0.0
+@st.cache_data(ttl=180)
+def get_twse_realtime_quotes(tickers_tuple):
+    """直接向台灣證交所 (TWSE / TPEx) 官方 MIS 系統批次抓取最新成交價與除息後精準平盤參考價"""
+    quotes = {}
+    if not tickers_tuple:
+        return quotes
+        
+    ex_ch_list = []
+    for t in tickers_tuple:
+        clean_t = str(t).strip().upper().replace('.TWO', '').replace('.TW', '')
+        if not clean_t: continue
+        if str(t).upper().endswith('.TWO') or clean_t.endswith('B') or clean_t.endswith('C') or clean_t == '009815':
+            ex_ch_list.append(f"otc_{clean_t}.tw")
+        else:
+            ex_ch_list.append(f"tse_{clean_t}.tw")
+            
+    chunk_size = 25
+    for i in range(0, len(ex_ch_list), chunk_size):
+        chunk = ex_ch_list[i:i+chunk_size]
+        url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={'|'.join(chunk)}&json=1&delay=0"
+        try:
+            headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+            resp = requests.get(url, headers=headers, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                for msg in data.get('msgArray', []):
+                    code = str(msg.get('c', '')).strip()
+                    if not code: continue
+                    
+                    y_str = str(msg.get('y', '-')).strip()
+                    prev_close = float(y_str) if y_str not in ['-', '', 'null', 'None'] else 0.0
+                    
+                    z_str = str(msg.get('z', '-')).strip()
+                    curr_price = 0.0
+                    if z_str not in ['-', '', 'null', 'None']:
+                        try: curr_price = float(z_str)
+                        except: curr_price = 0.0
+                        
+                    if curr_price <= 0:
+                        b_first = str(msg.get('b', '')).split('_')[0].strip()
+                        a_first = str(msg.get('a', '')).split('_')[0].strip()
+                        if b_first and b_first not in ['-', '']:
+                            try: curr_price = float(b_first)
+                            except: pass
+                        elif a_first and a_first not in ['-', '']:
+                            try: curr_price = float(a_first)
+                            except: pass
+                            
+                    if curr_price > 0 and prev_close > 0:
+                        ret_1d = ((curr_price - prev_close) / prev_close) * 100.0
+                        quotes[code] = {
+                            'price': curr_price,
+                            'prev_close': prev_close,
+                            'ret_1d': ret_1d
+                        }
+        except Exception:
+            pass
+    return quotes
 
-@st.cache_data(ttl=600)
-def get_usdtwd():
+def extract_accurate_price_and_daily_ret(tk, hist_raw, twse_quote=None):
+    """三層精準防禦計算【最新收盤價】與【日漲跌(%)】"""
+    if twse_quote and twse_quote.get('price', 0) > 0 and twse_quote.get('prev_close', 0) > 0:
+        return float(twse_quote['price']), float(twse_quote['ret_1d'])
+
+    curr_p = 0.0
+    ret_1d = 0.0
+
+    if hist_raw is not None and not hist_raw.empty and 'Close' in hist_raw.columns:
+        df_clean = hist_raw.dropna(subset=['Close']).copy()
+        if not df_clean.empty:
+            df_clean.index = pd.to_datetime(df_clean.index).tz_localize(None).normalize()
+            df_clean = df_clean[~df_clean.index.duplicated(keep='last')].sort_index()
+            
+            curr_p = float(df_clean['Close'].iloc[-1])
+            
+            if len(df_clean) >= 2:
+                prev_p = float(df_clean['Close'].iloc[-2])
+                div_last_day = float(df_clean['Dividends'].iloc[-1]) if 'Dividends' in df_clean.columns else 0.0
+                ref_prev_p = (prev_p - div_last_day) if (div_last_day > 0 and prev_p > div_last_day) else prev_p
+                if ref_prev_p > 0:
+                    ret_1d = ((curr_p - ref_prev_p) / ref_prev_p) * 100.0
+
     try:
-        hist = yf.Ticker("TWD=X").history(period="5d")
-        if not hist.empty: return float(hist['Close'].dropna().iloc[-1])
-    except: pass
+        fi = tk.fast_info
+        fi_last = None
+        fi_prev = None
+        try: fi_last = float(fi['last_price'])
+        except:
+            try: fi_last = float(fi.last_price)
+            except: pass
+        try: fi_prev = float(fi['previous_close'])
+        except:
+            try: fi_prev = float(fi.previous_close)
+            except: pass
+            
+        if fi_last and fi_last > 0:
+            if abs(fi_last - curr_p) > 1e-3 and fi_prev and fi_prev > 0 and abs(fi_prev - fi_last) > 1e-5:
+                curr_p = fi_last
+                ret_1d = ((fi_last - fi_prev) / fi_prev) * 100.0
+    except Exception:
+        pass
+
+    return curr_p, ret_1d
+
+@st.cache_data(ttl=300)
+def get_basic_data(ticker, market="台股", twse_price=0.0):
+    """同步解析「除息日」與「現金股利發放日」，並以【現金股利發放日】作為 2026 年度與近一年 (滾動 365 天) 計算基準"""
+    for _ in range(3):
+        try:
+            time.sleep(0.2)
+            tk = yf.Ticker(ticker)
+            hist = tk.history(period="2y", auto_adjust=False)
+            if not hist.empty:
+                price, _ = extract_accurate_price_and_daily_ret(
+                    tk, hist, {'price': twse_price, 'prev_close': twse_price, 'ret_1d': 0.0} if twse_price > 0 else None
+                )
+                
+                official_pay_ts = None
+                try:
+                    cal = tk.calendar
+                    if isinstance(cal, dict) and 'Dividend Date' in cal and cal['Dividend Date'] is not None:
+                        official_pay_ts = pd.to_datetime(cal['Dividend Date']).tz_localize(None).normalize()
+                except:
+                    pass
+                
+                now_norm = pd.Timestamp.now().normalize()
+                one_yr_ago = now_norm - pd.Timedelta(days=365)
+                
+                div_2026 = 0.0
+                div_1y = 0.0
+                div_events = []
+                
+                if 'Dividends' in hist.columns:
+                    divs_series = hist['Dividends'].copy()
+                    divs_series.index = pd.to_datetime(divs_series.index).tz_localize(None).normalize()
+                    divs_series = divs_series[~divs_series.index.duplicated(keep='last')]
+                    divs = divs_series[divs_series > 0]
+                    
+                    for ex_dt_naive, val in divs.items():
+                        v = float(val)
+                        pay_dt_naive = estimate_payment_date(ticker, market, ex_dt_naive, official_pay_ts)
+                        is_in_1y = bool((pay_dt_naive >= one_yr_ago) and (ex_dt_naive <= now_norm))
+                        
+                        if pay_dt_naive.year == 2026:
+                            div_2026 += v
+                        if is_in_1y:
+                            div_1y += v
+                            
+                        div_events.append({
+                            'ex_date': ex_dt_naive.strftime('%Y-%m-%d'),
+                            'pay_date': pay_dt_naive.strftime('%Y-%m-%d'),
+                            'year': pay_dt_naive.year,
+                            'month': pay_dt_naive.month,
+                            'year_month': pay_dt_naive.strftime('%Y-%m'),
+                            'div_per_share': v,
+                            'in_rolling_1y': is_in_1y
+                        })
+                return price, div_2026, div_1y, div_events
+        except:
+            time.sleep(0.5)
+    return (twse_price if twse_price > 0 else 0.0), 0.0, 0.0, []
+
+@st.cache_data(ttl=300)
+def get_usdtwd():
+    for _ in range(3):
+        try:
+            time.sleep(0.2)
+            hist = yf.Ticker("TWD=X").history(period="5d")
+            if not hist.empty: return float(hist['Close'].dropna().iloc[-1])
+        except: time.sleep(0.5)
     return 32.5
+
+@st.cache_data(ttl=1800)
+def get_fx_data():
+    try:
+        data = yf.Ticker("TWD=X").history(period="1y").dropna(subset=['Close'])
+        if not data.empty:
+            data['MA20'] = data['Close'].rolling(window=20, min_periods=1).mean()
+            data['MA60'] = data['Close'].rolling(window=60, min_periods=1).mean()
+            return data
+    except: pass
+    return pd.DataFrame()
 
 @st.cache_data(ttl=3600)
 def get_benchmark_returns():
     benchmarks = {'台股': 0.0, '美股': 0.0}
     try:
-        tw = yf.Ticker("^TWII").history(period="1y")
-        if len(tw) > 252: benchmarks['台股'] = ((tw['Close'].iloc[-1] - tw['Close'].iloc[-252]) / tw['Close'].iloc[-252]) * 100
+        tw_hist = yf.Ticker("^TWII").history(period="1y", auto_adjust=True).dropna(subset=['Close'])
+        if not tw_hist.empty:
+            tw_hist.index = pd.to_datetime(tw_hist.index).tz_localize(None).normalize()
+            tw_hist = tw_hist[~tw_hist.index.duplicated(keep='last')]
+            if len(tw_hist) > 252: benchmarks['台股'] = ((tw_hist['Close'].iloc[-1] - tw_hist['Close'].iloc[-252]) / tw_hist['Close'].iloc[-252]) * 100
+            else: benchmarks['台股'] = ((tw_hist['Close'].iloc[-1] - tw_hist['Close'].iloc[0]) / tw_hist['Close'].iloc[0]) * 100
     except: pass
     try:
-        us = yf.Ticker("^GSPC").history(period="1y")
-        if len(us) > 252: benchmarks['美股'] = ((us['Close'].iloc[-1] - us['Close'].iloc[-252]) / us['Close'].iloc[-252]) * 100
+        us_hist = yf.Ticker("^GSPC").history(period="1y", auto_adjust=True).dropna(subset=['Close'])
+        if not us_hist.empty:
+            us_hist.index = pd.to_datetime(us_hist.index).tz_localize(None).normalize()
+            us_hist = us_hist[~us_hist.index.duplicated(keep='last')]
+            if len(us_hist) > 252: benchmarks['美股'] = ((us_hist['Close'].iloc[-1] - us_hist['Close'].iloc[-252]) / us_hist['Close'].iloc[-252]) * 100
+            else: benchmarks['美股'] = ((us_hist['Close'].iloc[-1] - us_hist['Close'].iloc[0]) / us_hist['Close'].iloc[0]) * 100
     except: pass
     return benchmarks
 
-@st.cache_data(ttl=900)
-def get_perf_div_data(sym, display_ticker, market, bench_returns):
+@st.cache_data(ttl=3600)
+def get_fundamental_info(sym):
     try:
-        tk = yf.Ticker(sym)
-        hist = tk.history(period="2y", auto_adjust=True)
-        if not hist.empty:
-            valid = hist['Close'].dropna()
-            curr_p = float(valid.iloc[-1])
-            def calc_ret(days):
-                if len(valid) > days: return ((curr_p - float(valid.iloc[-days])) / float(valid.iloc[-days])) * 100
-                elif len(valid) > 0: return ((curr_p - float(valid.iloc[0])) / float(valid.iloc[0])) * 100
-                return 0.0
-            ret_1q, ret_6m = calc_ret(63), calc_ret(126)
-            ret_1y = ((curr_p - float(valid.iloc[-252])) / float(valid.iloc[-252])) * 100 if len(valid) > 252 else calc_ret(0)
-            rel_val = ret_1y - bench_returns.get(market, 0.0)
-            
-            info = tk.info
-            is_etf = 'ETF' in str(info.get('quoteType', '')).upper() or 'MUTUALFUND' in str(info.get('quoteType', '')).upper()
-            roe = float(info.get('returnOnEquity', 0)) * 100 if info.get('returnOnEquity') is not None and not is_etf else None
-            
-            tot_div = float(hist['Dividends'].sum()) if 'Dividends' in hist.columns else 0.0
-            yld = (tot_div / curr_p) * 100 if curr_p > 0 else 0.0
-            
-            return {
-                "市場": market, "代號": display_ticker, "收盤價": curr_p,
-                "近一季含息報酬": ret_1q, "近半年含息報酬": ret_6m, "近一年含息報酬": ret_1y,
-                "相對大盤": rel_val, "近一年殖利率": yld, "ROE": roe
-            }
-    except: pass
-    return None
+        time.sleep(0.1)
+        info = yf.Ticker(sym).info
+        return {
+            'quoteType': info.get('quoteType'),
+            'beta': info.get('beta'),
+            'returnOnEquity': info.get('returnOnEquity'),
+            'trailingPE': info.get('trailingPE'),
+            'regularMarketPrice': info.get('regularMarketPrice') or info.get('currentPrice'),
+            'regularMarketPreviousClose': info.get('regularMarketPreviousClose') or info.get('previousClose'),
+            'regularMarketChangePercent': info.get('regularMarketChangePercent'),
+            'dividendDate': info.get('dividendDate')
+        }
+    except: return {}
 
-@st.cache_data(ttl=600)
+@st.cache_data(ttl=300)
+def get_perf_div_data(sym, display_ticker, market, bench_returns, display_name, twse_quote=None):
+    """雙軌精準版績效與日漲跌計算引擎（完全同步 PC 版）"""
+    result = {
+        "市場": market, "代號": display_ticker, "顯示名稱": display_name, "收盤價": 0.0,
+        "日漲跌(%)": 0.0, "近一個月含息報酬": 0.0, "近一季含息報酬": 0.0, "近半年含息報酬": 0.0, "近一年含息報酬": 0.0,
+        "相對大盤": 0.0, "近一年殖利率": 0.0, "總配息金額": 0.0,
+        "近一年配息明細": "無配息紀錄", "ROE": None
+    }
+    for _ in range(3):
+        try:
+            time.sleep(0.25)
+            tk = yf.Ticker(sym)
+            
+            hist_raw = tk.history(period="2y", auto_adjust=False)
+            hist_adj = tk.history(period="2y", auto_adjust=True)
+            
+            if not hist_raw.empty and len(hist_raw['Close'].dropna()) > 0:
+                curr_p, ret_1d = extract_accurate_price_and_daily_ret(tk, hist_raw, twse_quote)
+                
+                f_info = get_fundamental_info(sym)
+                if not twse_quote:
+                    info_p = f_info.get('regularMarketPrice')
+                    info_prev = f_info.get('regularMarketPreviousClose')
+                    if info_p and info_prev and float(info_p) > 0 and float(info_prev) > 0:
+                        if abs(float(info_p) - curr_p) > 1e-3 or abs(ret_1d) < 1e-6:
+                            curr_p = float(info_p)
+                            ret_1d = ((curr_p - float(info_prev)) / float(info_prev)) * 100.0
+
+                if not hist_adj.empty and 'Close' in hist_adj.columns:
+                    df_adj_clean = hist_adj.dropna(subset=['Close']).copy()
+                    df_adj_clean.index = pd.to_datetime(df_adj_clean.index).tz_localize(None).normalize()
+                    df_adj_clean = df_adj_clean[~df_adj_clean.index.duplicated(keep='last')].sort_index()
+                    valid_adj = df_adj_clean['Close']
+                else:
+                    valid_adj = hist_raw['Close'].dropna()
+                    
+                curr_adj = float(valid_adj.iloc[-1])
+                
+                def calc_ret(days_back):
+                    if len(valid_adj) > days_back:
+                        past_p = float(valid_adj.iloc[-(days_back + 1)])
+                        return ((curr_adj - past_p) / past_p) * 100 if past_p > 0 else 0.0
+                    elif len(valid_adj) > 0:
+                        past_p = float(valid_adj.iloc[0])
+                        return ((curr_adj - past_p) / past_p) * 100 if past_p > 0 else 0.0
+                    return 0.0
+
+                ret_1m = calc_ret(21)
+                ret_1q = calc_ret(63)
+                ret_6m = calc_ret(126)
+                ret_1y = calc_ret(252)
+
+                bench_ret = bench_returns.get(market, 0.0)
+                rel_val = ret_1y - bench_ret
+
+                is_etf = 'ETF' in str(f_info.get('quoteType', '')).upper() or 'MUTUALFUND' in str(f_info.get('quoteType', '')).upper()
+                
+                roe_raw = f_info.get('returnOnEquity')
+                roe_val = float(roe_raw) * 100 if roe_raw is not None and not is_etf else None
+
+                div_records = []
+                tot_div = 0.0
+                one_yr_ago = (pd.Timestamp.now().normalize() - pd.Timedelta(days=365))
+                if 'Dividends' in hist_raw.columns:
+                    divs_series = hist_raw['Dividends'].copy()
+                    divs_series.index = pd.to_datetime(divs_series.index).tz_localize(None).normalize()
+                    divs_series = divs_series[~divs_series.index.duplicated(keep='last')]
+                    divs = divs_series[divs_series > 0]
+                    for dt_naive, val in divs.sort_index(ascending=False).items():
+                        pay_dt = estimate_payment_date(display_ticker, market, dt_naive)
+                        if pay_dt >= one_yr_ago:
+                            div_records.append(f"發放{pay_dt.strftime('%Y-%m-%d')}(除息{dt_naive.strftime('%m/%d')}): ${val:.2f}")
+                            tot_div += float(val)
+
+                div_history_str = " / ".join(div_records) if div_records else "無配息紀錄"
+                yield_1y = (tot_div / curr_p) * 100 if curr_p > 0 and tot_div > 0 else 0.0
+
+                result.update({
+                    "收盤價": curr_p, "日漲跌(%)": float(ret_1d), "近一個月含息報酬": float(ret_1m), 
+                    "近一季含息報酬": float(ret_1q), "近半年含息報酬": float(ret_6m), 
+                    "近一年含息報酬": float(ret_1y), "相對大盤": float(rel_val), "近一年殖利率": float(yield_1y), 
+                    "總配息金額": float(tot_div), "近一年配息明細": div_history_str, "ROE": roe_val
+                })
+                return result
+        except:
+            time.sleep(0.8)
+    return result
+
+@st.cache_data(ttl=300)
 def get_single_stock_chart_data(sym):
     try:
         df = yf.download(sym, period="3y", progress=False, threads=False)
         if not df.empty and len(df) >= 2:
             if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
-            df = df.astype(float).dropna(subset=['Close'])
-            df['MA10'] = df['Close'].rolling(10).mean()
-            df['MA20'] = df['Close'].rolling(20).mean()
-            df['K_d'], df['D_d'] = 50.0, 50.0
+            if isinstance(df.index, pd.DatetimeIndex) and df.index.tz is not None: df.index = df.index.tz_convert(None)
+            df.index = pd.to_datetime(df.index).normalize()
+            df = df[~df.index.duplicated(keep='last')].sort_index()
+            
+            available_cols = [c for c in ['Open', 'High', 'Low', 'Close', 'Volume'] if c in df.columns]
+            df = df[available_cols].astype(float).dropna(subset=['Close'])
+            if df.empty or len(df) < 2: return None
+            
+            # 完整計算 MA5, MA10, MA20, 季線
+            df['MA5'] = df['Close'].rolling(5, min_periods=1).mean()
+            df['MA10'] = df['Close'].rolling(10, min_periods=1).mean()
+            df['MA20'] = df['Close'].rolling(20, min_periods=1).mean()
+            is_tw = sym.endswith('.TW') or sym.endswith('.TWO')
+            df['季線'] = df['Close'].rolling(60 if is_tw else 50, min_periods=1).mean()
+            
             if 'High' in df.columns and 'Low' in df.columns:
-                l, h = df['Low'].rolling(9).min(), df['High'].rolling(9).max()
-                rsv = (df['Close'] - l) / (h - l + 1e-9) * 100
+                low_min = df['Low'].rolling(9, min_periods=1).min()
+                high_max = df['High'].rolling(9, min_periods=1).max()
+                rsv = (df['Close'] - low_min) / (high_max - low_min + 1e-9) * 100
                 df['K_d'] = rsv.ewm(com=2, adjust=False).mean()
                 df['D_d'] = df['K_d'].ewm(com=2, adjust=False).mean()
+            
+            df['EMA12'] = df['Close'].ewm(span=12, adjust=False).mean()
+            df['EMA26'] = df['Close'].ewm(span=26, adjust=False).mean()
+            df['MACD'] = df['EMA12'] - df['EMA26']
+            df['MACD_Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
+            df['MACD_Hist'] = df['MACD'] - df['MACD_Signal']
             return df
     except: pass
     return None
 
 # ==========================================
-# 3. 手機版 UI
+# 3. 手機版隨身 UI 渲染與共用資料計算
 # ==========================================
-st.title("📱 行動隨身儀表板")
+st.title("📱 行動投資隨身儀表板")
+
 col_l, col_r = st.columns([1, 2])
 with col_l:
     if st.button("🔄 刷新"):
         st.cache_data.clear()
+        if "tw_portfolio" in st.session_state: del st.session_state["tw_portfolio"]
+        if "us_portfolio" in st.session_state: del st.session_state["us_portfolio"]
         st.rerun()
 with col_r:
     st.caption(f"更新:{datetime.now().strftime('%H:%M')}")
 
-tab1, tab_hl, tab_comp, tab2, tab3, tab_etf, tab4, tab5 = st.tabs(["💰資產", "🎯亮點", "🆚比較", "📈技術", "🏆績效", "🧩成分", "📖心得", "📝管理"])
+# 預先同步證交所即時報價、資產市值與每月配息資料（供各分頁共用，100% 同步）
+with st.spinner("同步即時報價、資產與現金股利發放紀錄..."):
+    usdtwd = get_usdtwd()
+    
+    tw_ticker_list = tuple(
+        str(item.get('Ticker', '')).strip() 
+        for item in PORTFOLIO_TW 
+        if pd.notna(item.get('Ticker')) and str(item.get('Ticker', '')).strip().lower() not in ['nan', 'none', '']
+    )
+    twse_quotes_map = get_twse_realtime_quotes(tw_ticker_list)
+    
+    total_market_value, total_dividends_2026, total_dividends_1y = 0, 0, 0
+    asset_allocation = {}
+    individual_holdings = [] 
+    monthly_dividend_records = []
 
-with tab1:
-    with st.spinner("算資產中..."):
-        usdtwd = get_usdtwd()
-        total_market_value, total_div_2026, total_div_1y = 0, 0, 0
-        asset_alloc = {}
-        
-        for item in PORTFOLIO_TW:
-            tk = str(item.get('Ticker', '')).strip()
-            if tk:
-                cat = str(item.get('類別', '台股')).strip()
-                p, d26, d1y = get_basic_data(get_yf_ticker_tw(tk))
-                sh = safe_float(item.get('Shares')) + safe_float(item.get('出借'))
-                if p > 0 and sh > 0:
-                    val = p * sh
-                    total_market_value += val
-                    total_div_2026 += d26 * sh
-                    total_div_1y += d1y * sh
-                    asset_alloc[cat] = asset_alloc.get(cat, 0) + val
-                    
-        for item in PORTFOLIO_US:
-            tk = str(item.get('Ticker', '')).strip()
-            if tk:
-                cat = str(item.get('類別', '美股')).strip()
-                p, d26, d1y = get_basic_data(tk)
-                sh = safe_float(item.get('Shares')) + safe_float(item.get('複委託'))
-                if p > 0 and sh > 0:
-                    val = p * sh * usdtwd
-                    total_market_value += val
-                    total_div_2026 += d26 * sh * usdtwd
-                    total_div_1y += d1y * sh * usdtwd
-                    asset_alloc[cat] = asset_alloc.get(cat, 0) + val
-
-        c1, c2 = st.columns(2)
-        c1.metric("總市值", f"${total_market_value:,.0f}")
-        c2.metric("匯率", f"{usdtwd:.3f}")
-        
-        df_hist = load_value_history()
-        if not df_hist.empty and 'Date' in df_hist.columns:
-            df_hist['Date'] = pd.to_datetime(df_hist['Date'], errors='coerce').dt.strftime('%m/%d')
-            df_hist['Total_Value'] = pd.to_numeric(df_hist['Total_Value'].astype(str).str.replace(r'[^\d.-]', '', regex=True), errors='coerce').fillna(0)
-            if len(df_hist) > 1:
-                st.caption("📈 市值變化")
-                fig = px.line(df_hist, x='Date', y='Total_Value', markers=True)
-                fig.update_layout(height=200, margin=dict(t=0,b=0,l=0,r=0), yaxis_title=None, xaxis_title=None)
-                st.plotly_chart(fig, use_container_width=True)
-
-with tab_hl:
-    with st.spinner("掃描技術訊號..."):
-        df_db = load_technical_db()
-        if not df_db.empty:
-            for col in ['bull_score', 'bear_score']: df_db[col] = pd.to_numeric(df_db.get(col, 0), errors='coerce').fillna(0)
-            df_db['_raw_pe'] = pd.to_numeric(df_db.get('_raw_pe'), errors='coerce')
+    for item in PORTFOLIO_TW:
+        if pd.notna(item.get('Ticker')):
+            ticker_str = str(item['Ticker']).strip()
+            if not ticker_str or ticker_str.lower() in ['nan', 'none', '']: continue
+            ticker = get_yf_ticker_tw(ticker_str)
+            asset_type = str(item.get('類別', '台股未分類')).strip()
+            if not asset_type or asset_type.lower() == 'nan': asset_type = '台股未分類'
             
-            df_db['tags_str'] = df_db.get('tags', '').astype(str)
-            df_db['策略'] = df_db.get('策略', '').astype(str)
+            clean_code = ticker_str.upper().replace('.TWO', '').replace('.TW', '')
+            twse_p = twse_quotes_map.get(clean_code, {}).get('price', 0.0)
+            
+            price, div_2026, div_1y, div_events = get_basic_data(ticker, "台股", twse_p)
+            tot_shares = safe_float(item.get('Shares')) + safe_float(item.get('出借'))
+            
+            if price > 0 and tot_shares > 0:
+                val = price * tot_shares
+                div_tot_2026 = div_2026 * tot_shares
+                div_tot_1y = div_1y * tot_shares
+                total_market_value += val
+                total_dividends_2026 += div_tot_2026
+                total_dividends_1y += div_tot_1y
+                asset_allocation[asset_type] = asset_allocation.get(asset_type, 0) + val
+                
+                disp_qty = f"{int(tot_shares/1000)}張" if tot_shares >= 1000 and tot_shares % 1000 == 0 else f"{tot_shares:g}股"
+                display_name = format_display_name(item.get('名稱'), ticker_str)
+                individual_holdings.append({
+                    '標的': display_name, '標的與股數': f"{display_name} ({disp_qty})", 
+                    '總市值': val, '股息': div_tot_2026, '類別': asset_type, '總股數': tot_shares
+                })
+                
+                for ev in div_events:
+                    monthly_dividend_records.append({
+                        '發放日': ev['pay_date'],
+                        '除息日': ev['ex_date'],
+                        '年份': ev['year'],
+                        '月份': ev['month'],
+                        '年月': ev['year_month'],
+                        '市場': '台股',
+                        '代號': ticker_str,
+                        '標的': display_name,
+                        '標的與股數': f"{display_name} ({disp_qty})",
+                        '資產類別': asset_type,
+                        '持股數': tot_shares,
+                        '持股顯示': disp_qty,
+                        '每股配息(原幣)': ev['div_per_share'],
+                        '股息金額(TWD)': ev['div_per_share'] * tot_shares,
+                        'in_rolling_1y': ev['in_rolling_1y']
+                    })
+
+    for item in PORTFOLIO_US:
+        if pd.notna(item.get('Ticker')):
+            ticker_str = str(item['Ticker']).strip()
+            if not ticker_str or ticker_str.lower() in ['nan', 'none', '']: continue
+            asset_type = str(item.get('類別', '美股未分類')).strip()
+            if not asset_type or asset_type.lower() == 'nan': asset_type = '美股未分類'
+            
+            price, div_2026, div_1y, div_events = get_basic_data(ticker_str, "美股", 0.0)
+            tot_shares = safe_float(item.get('Shares')) + safe_float(item.get('複委託'))
+            
+            if price > 0 and tot_shares > 0:
+                val = price * tot_shares * usdtwd
+                div_tot_2026 = div_2026 * tot_shares * usdtwd
+                div_tot_1y = div_1y * tot_shares * usdtwd
+                total_market_value += val
+                total_dividends_2026 += div_tot_2026
+                total_dividends_1y += div_tot_1y
+                asset_allocation[asset_type] = asset_allocation.get(asset_type, 0) + val
+                
+                disp_qty = f"{tot_shares:g}股"
+                display_name = format_display_name(item.get('名稱'), ticker_str)
+                individual_holdings.append({
+                    '標的': display_name, '標的與股數': f"{display_name} ({disp_qty})", 
+                    '總市值': val, '股息': div_tot_2026, '類別': asset_type, '總股數': tot_shares
+                })
+                
+                for ev in div_events:
+                    monthly_dividend_records.append({
+                        '發放日': ev['pay_date'],
+                        '除息日': ev['ex_date'],
+                        '年份': ev['year'],
+                        '月份': ev['month'],
+                        '年月': ev['year_month'],
+                        '市場': '美股',
+                        '代號': ticker_str,
+                        '標的': display_name,
+                        '標的與股數': f"{display_name} ({disp_qty})",
+                        '資產類別': asset_type,
+                        '持股數': tot_shares,
+                        '持股顯示': disp_qty,
+                        '每股配息(原幣)': ev['div_per_share'],
+                        '股息金額(TWD)': ev['div_per_share'] * tot_shares * usdtwd,
+                        'in_rolling_1y': ev['in_rolling_1y']
+                    })
+
+tab1, tab_div, tab_hl, tab_comp, tab2, tab3, tab_etf, tab_report, tab4, tab5 = st.tabs([
+    "💰資產", "📅股息", "🎯亮點", "🆚比較", "📈技術", "🏆績效", "🧩成分", "📰快報", "📖心得", "📝管理"
+])
+
+# ------------------------------------------
+# TAB 1: 投資組合總覽 (含總市值與總股息雙趨勢圖)
+# ------------------------------------------
+with tab1:
+    col_m1, col_m2 = st.columns(2)
+    col_m1.metric("總市值 (TWD)", f"${total_market_value:,.0f}")
+    col_m2.metric("目前匯率", f"{usdtwd:.3f}")
+    
+    col_m3, col_m4 = st.columns(2)
+    col_m3.metric("2026 累計發放股息", f"${total_dividends_2026:,.0f}")
+    col_m4.metric("近一年累計發放股息", f"${total_dividends_1y:,.0f}")
+
+    df_history = load_value_history()
+    df_history_to_display = pd.DataFrame()
+    history_error = False
+    
+    today_str = datetime.now().strftime('%Y-%m-%d')
+    now_time = datetime.now().strftime('%H:%M:%S')
+
+    if not df_history.empty:
+        df_history.columns = [str(c).strip().replace(' ', '_') for c in df_history.columns]
+        df_history = df_history.loc[:, ~df_history.columns.duplicated()]
+        
+        if 'Date' in df_history.columns and 'Total_Value' in df_history.columns:
+            df_history['Date'] = pd.to_datetime(df_history['Date'], errors='coerce').dt.strftime('%Y-%m-%d')
+            df_history = df_history.dropna(subset=['Date'])
+            df_history['Total_Value'] = pd.to_numeric(df_history['Total_Value'].astype(str).str.replace(r'[^\d.-]', '', regex=True), errors='coerce').fillna(0)
+            
+            if 'Total_Dividend_1Y' not in df_history.columns:
+                df_history['Total_Dividend_1Y'] = np.nan
+            else:
+                df_history['Total_Dividend_1Y'] = pd.to_numeric(df_history['Total_Dividend_1Y'].astype(str).str.replace(r'[^\d.-]', '', regex=True), errors='coerce')
+                
+            if 'Total_Dividend_2026' not in df_history.columns:
+                df_history['Total_Dividend_2026'] = np.nan
+            else:
+                df_history['Total_Dividend_2026'] = pd.to_numeric(df_history['Total_Dividend_2026'].astype(str).str.replace(r'[^\d.-]', '', regex=True), errors='coerce')
+            
+            if len(df_history) >= 1:
+                if today_str in df_history['Date'].values:
+                    idx = df_history.index[df_history['Date'] == today_str].tolist()[0]
+                    existing_val = safe_float(df_history.at[idx, 'Total_Value'])
+                    existing_div_1y = safe_float(df_history.at[idx, 'Total_Dividend_1Y'])
+                    existing_div_2026 = safe_float(df_history.at[idx, 'Total_Dividend_2026'])
+                    
+                    if (abs(existing_val - total_market_value) > 1 or 
+                        abs(existing_div_1y - total_dividends_1y) > 1 or 
+                        abs(existing_div_2026 - total_dividends_2026) > 1):
+                        df_history.at[idx, 'Total_Value'] = round(total_market_value, 0)
+                        df_history.at[idx, 'Total_Dividend_1Y'] = round(total_dividends_1y, 0)
+                        df_history.at[idx, 'Total_Dividend_2026'] = round(total_dividends_2026, 0)
+                        df_history.at[idx, 'Last_Updated'] = now_time
+                        try:
+                            df_to_save = df_history.fillna("")
+                            conn.update(worksheet="Value_History", data=df_to_save)
+                            st.cache_data.clear()
+                        except: pass
+                else:
+                    new_row = pd.DataFrame([{
+                        'Date': today_str, 
+                        'Total_Value': round(total_market_value, 0), 
+                        'Total_Dividend_1Y': round(total_dividends_1y, 0),
+                        'Total_Dividend_2026': round(total_dividends_2026, 0),
+                        'Last_Updated': now_time
+                    }])
+                    df_history = pd.concat([df_history, new_row], ignore_index=True)
+                    try:
+                        df_to_save = df_history.fillna("")
+                        conn.update(worksheet="Value_History", data=df_to_save)
+                        st.cache_data.clear()
+                    except: pass
+                df_history_to_display = df_history.copy()
+            else: history_error = True
+        else: history_error = True
+    else: history_error = True
+
+    if history_error or df_history_to_display.empty or 'Total_Value' not in df_history_to_display.columns:
+        df_history_to_display = pd.DataFrame([{
+            'Date': today_str, 
+            'Total_Value': round(total_market_value, 0),
+            'Total_Dividend_1Y': round(total_dividends_1y, 0),
+            'Total_Dividend_2026': round(total_dividends_2026, 0),
+            'Last_Updated': now_time
+        }])
+
+    # 1. 總市值每日變化趨勢
+    if not df_history_to_display.empty and len(df_history_to_display) > 1:
+        st.divider()
+        st.caption("📈 總市值每日變化趨勢")
+        df_history_to_display['Total_Value'] = pd.to_numeric(df_history_to_display['Total_Value'], errors='coerce').fillna(0)
+        fig_hist = px.line(df_history_to_display, x='Date', y='Total_Value', markers=True)
+        fig_hist.update_traces(text=df_history_to_display['Total_Value'], textposition="top center", texttemplate='%{text:,.0f}', line_color='#3498db')
+        fig_hist.update_layout(height=250, margin=dict(t=15, b=10, l=10, r=10), yaxis_title=None, xaxis_title=None)
+        st.plotly_chart(fig_hist, use_container_width=True)
+
+    # 2. 總股息每日變化趨勢
+    if not df_history_to_display.empty:
+        st.divider()
+        st.caption("💰 總股息每日變化趨勢 (隨加減碼與發放記錄)")
+        div_trend_metric = st.radio(
+            "股息追蹤指標：",
+            ["近一年累計股息", "2026 累計股息"],
+            horizontal=True,
+            key="m_div_trend_radio"
+        )
+        target_div_col = 'Total_Dividend_1Y' if "近一年" in div_trend_metric else 'Total_Dividend_2026'
+        current_fallback_val = total_dividends_1y if target_div_col == 'Total_Dividend_1Y' else total_dividends_2026
+        
+        df_div_hist_plot = df_history_to_display.copy()
+        df_div_hist_plot[target_div_col] = pd.to_numeric(df_div_hist_plot[target_div_col], errors='coerce')
+        df_div_hist_plot.loc[df_div_hist_plot['Date'] == today_str, target_div_col] = round(current_fallback_val, 0)
+        df_div_valid = df_div_hist_plot.dropna(subset=[target_div_col])
+        df_div_valid = df_div_valid[df_div_valid[target_div_col] > 0]
+        
+        if not df_div_valid.empty:
+            fig_div_hist = px.line(df_div_valid, x='Date', y=target_div_col, markers=True)
+            fig_div_hist.update_traces(text=df_div_valid[target_div_col], textposition="top center", texttemplate='%{text:,.0f}', line_color='#2ecc71')
+            fig_div_hist.update_layout(height=250, margin=dict(t=15, b=10, l=10, r=10), yaxis_title=None, xaxis_title=None)
+            st.plotly_chart(fig_div_hist, use_container_width=True)
+
+    df_ind = pd.DataFrame(individual_holdings)
+    category_color_map = {}
+    if not df_ind.empty:
+        unique_categories = df_ind['類別'].unique().tolist()
+        plotly_colors = px.colors.qualitative.Safe + px.colors.qualitative.Plotly 
+        category_color_map = {cat: plotly_colors[i % len(plotly_colors)] for i, cat in enumerate(unique_categories)}
+
+    if asset_allocation:
+        st.divider()
+        st.caption("📊 資產類別佔比")
+        df_allocation = pd.DataFrame(list(asset_allocation.items()), columns=['類別', '市值'])
+        fig_pie = px.pie(df_allocation, values='市值', names='類別', hole=0.4, color='類別', color_discrete_map=category_color_map)
+        fig_pie.update_traces(textposition='inside', textinfo='percent+label')
+        fig_pie.update_layout(height=270, margin=dict(t=10, b=10, l=10, r=10), showlegend=False)
+        st.plotly_chart(fig_pie, use_container_width=True)
+
+    st.divider()
+    st.caption("💱 USD/TWD 匯率走勢 (1年)")
+    fx_data = get_fx_data()
+    if not fx_data.empty:
+        fig_fx = go.Figure()
+        fig_fx.add_trace(go.Scatter(x=fx_data.index, y=fx_data['Close'], mode='lines', name='USD/TWD', line=dict(color='white' if st.get_option('theme.base') == 'dark' else 'black', width=2)))
+        fig_fx.add_trace(go.Scatter(x=fx_data.index, y=fx_data['MA20'], mode='lines', name='MA20', line=dict(color='#3498db', dash='dash')))
+        fig_fx.add_trace(go.Scatter(x=fx_data.index, y=fx_data['MA60'], mode='lines', name='MA60', line=dict(color='#e74c3c', dash='dot')))
+        fig_fx.update_layout(height=240, margin=dict(t=10, b=10, l=10, r=10), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        st.plotly_chart(fig_fx, use_container_width=True)
+
+    if not df_ind.empty:
+        st.divider()
+        st.caption("📊 各標的總市值分佈 (TWD)")
+        df_mv_sorted = df_ind.sort_values(by='總市值', ascending=True)
+        dynamic_height = max(300, len(df_mv_sorted) * 35)
+        fig_mv_bar = px.bar(df_mv_sorted, x='總市值', y='標的與股數', orientation='h', color='類別', text_auto='.2s', color_discrete_map=category_color_map)
+        fig_mv_bar.update_layout(height=dynamic_height, margin=dict(l=10, r=10, t=10, b=10), showlegend=False, yaxis={'categoryorder':'array', 'categoryarray': df_mv_sorted['標的與股數']})
+        st.plotly_chart(fig_mv_bar, use_container_width=True)
+
+        st.caption("📊 各標的 2026 累計發放股息分佈 (TWD)")
+        df_div_sorted = df_ind.sort_values(by='股息', ascending=True)
+        fig_div_bar = px.bar(df_div_sorted, x='股息', y='標的與股數', orientation='h', color='類別', text_auto='.2s', color_discrete_map=category_color_map)
+        fig_div_bar.update_layout(height=dynamic_height, margin=dict(l=10, r=10, t=10, b=10), showlegend=False, yaxis={'categoryorder':'array', 'categoryarray': df_div_sorted['標的與股數']})
+        st.plotly_chart(fig_div_bar, use_container_width=True)
+
+# ------------------------------------------
+# TAB 2: 每月股息現金流 (依現金股利發放日統計)
+# ------------------------------------------
+with tab_div:
+    st.markdown("### 📅 每月股息現金流 (依發放日)")
+    st.caption("依據目前持股數與「現金股利發放日」統計每月實際入帳現金流。")
+
+    if monthly_dividend_records:
+        df_div_all = pd.DataFrame(monthly_dividend_records)
+        
+        div_period_mode = st.radio(
+            "統計區間：",
+            ["近一年 (滾動365天)", "2026 年度", "2025 年度"],
+            horizontal=True,
+            key="m_div_period_radio"
+        )
+
+        now_dt = pd.Timestamp.now().normalize()
+        if "近一年" in div_period_mode:
+            df_div_filtered = df_div_all[df_div_all['in_rolling_1y'] == True].copy()
+            base_months = pd.date_range(end=now_dt, periods=12, freq='MS').strftime('%Y-%m').tolist()
+            data_months = sorted(df_div_filtered['年月'].unique().tolist()) if not df_div_filtered.empty else []
+            month_axis = sorted(list(set(base_months + data_months)))
+        elif "2026" in div_period_mode:
+            df_div_filtered = df_div_all[df_div_all['年份'] == 2026].copy()
+            month_axis = [f"2026-{m:02d}" for m in range(1, 13)]
+        else:
+            df_div_filtered = df_div_all[df_div_all['年份'] == 2025].copy()
+            month_axis = [f"2025-{m:02d}" for m in range(1, 13)]
+
+        if not df_div_filtered.empty:
+            df_monthly_grouped = df_div_filtered.groupby(
+                ['年月', '標的與股數', '標的', '持股顯示', '市場'], as_index=False
+            ).agg({
+                '股息金額(TWD)': 'sum',
+                '每股配息(原幣)': 'sum',
+                '發放日': 'max',
+                '除息日': 'max'
+            })
+
+            df_month_totals = df_monthly_grouped.groupby('年月', as_index=False)['股息金額(TWD)'].sum()
+
+            tot_period_div = df_div_filtered['股息金額(TWD)'].sum()
+            avg_monthly_div = tot_period_div / 12.0
+            if not df_month_totals.empty:
+                max_row = df_month_totals.loc[df_month_totals['股息金額(TWD)'].idxmax()]
+                peak_month_str = f"{max_row['年月']} (${max_row['股息金額(TWD)']:,.0f})"
+            else:
+                peak_month_str = "無"
+
+            d_c1, d_c2 = st.columns(2)
+            d_c1.metric("區間發放總股息", f"${tot_period_div:,.0f}")
+            d_c2.metric("平均每月實領", f"${avg_monthly_div:,.0f}")
+            st.caption(f"🏆 最高入帳月份：**{peak_month_str}**")
+
+            fig_m_div = px.bar(
+                df_monthly_grouped,
+                x='年月',
+                y='股息金額(TWD)',
+                color='標的與股數',
+                title='📊 每月實領股息堆疊圖 (依發放日)',
+                hover_data={
+                    '年月': True,
+                    '標的與股數': False,
+                    '標的': True,
+                    '持股顯示': True,
+                    '發放日': True,
+                    '除息日': True,
+                    '每股配息(原幣)': ':.3f',
+                    '股息金額(TWD)': ':,.0f'
+                },
+                color_discrete_sequence=px.colors.qualitative.Prism + px.colors.qualitative.Safe + px.colors.qualitative.Vivid
+            )
+            
+            fig_m_div.add_trace(go.Scatter(
+                x=df_month_totals['年月'],
+                y=df_month_totals['股息金額(TWD)'],
+                text=df_month_totals['股息金額(TWD)'].apply(lambda v: f"${v:,.0f}" if v > 0 else ""),
+                mode='text',
+                textposition='top center',
+                textfont=dict(size=10, weight='bold'),
+                showlegend=False,
+                hoverinfo='skip'
+            ))
+            
+            fig_m_div.update_xaxes(type='category', categoryorder='array', categoryarray=month_axis, title=None)
+            max_y = df_month_totals['股息金額(TWD)'].max() if not df_month_totals.empty else 1000
+            fig_m_div.update_yaxes(title=None, range=[0, max_y * 1.22])
+            # 手機版圖例置於下方水平排列，避免擠壓圖表寬度
+            fig_m_div.update_layout(
+                barmode='stack',
+                height=480,
+                margin=dict(l=5, r=5, t=35, b=10),
+                legend=dict(title=None, orientation="h", yanchor="top", y=-0.22, xanchor="left", x=0)
+            )
+            st.plotly_chart(fig_m_div, use_container_width=True)
+
+            st.divider()
+
+            sub_div1, sub_div2 = st.tabs(["🧾 逐筆發放明細", "📋 標的×月份總表"])
+            with sub_div1:
+                df_detail_show = df_div_filtered.sort_values(by=['發放日', '股息金額(TWD)'], ascending=[False, False])[
+                    ['發放日', '除息日', '標的', '持股顯示', '股息金額(TWD)', '每股配息(原幣)']
+                ].copy()
+                st.dataframe(
+                    df_detail_show,
+                    use_container_width=True,
+                    hide_index=True,
+                    column_config={
+                        '發放日': st.column_config.TextColumn("💰發放日"),
+                        '除息日': st.column_config.TextColumn("除息日"),
+                        '標的': st.column_config.TextColumn("標的"),
+                        '持股顯示': st.column_config.TextColumn("股數"),
+                        '股息金額(TWD)': st.column_config.NumberColumn("實領(TWD)", format="$%,.0f"),
+                        '每股配息(原幣)': st.column_config.NumberColumn("每股息", format="%.3f")
+                    },
+                    height=420
+                )
+
+            with sub_div2:
+                pivot_df = df_div_filtered.pivot_table(
+                    index=['標的', '持股顯示'],
+                    columns='年月',
+                    values='股息金額(TWD)',
+                    aggfunc='sum',
+                    fill_value=0.0
+                ).reset_index()
+                
+                for m_col in month_axis:
+                    if m_col not in pivot_df.columns:
+                        pivot_df[m_col] = 0.0
+                
+                ordered_pivot_cols = ['標的', '持股顯示'] + [m for m in month_axis if m in pivot_df.columns]
+                pivot_df = pivot_df[ordered_pivot_cols]
+                pivot_df['總計(TWD)'] = pivot_df[[m for m in month_axis if m in pivot_df.columns]].sum(axis=1)
+                pivot_df = pivot_df.sort_values(by='總計(TWD)', ascending=False)
+
+                col_cfg = {
+                    '標的': st.column_config.TextColumn("標的"),
+                    '持股顯示': st.column_config.TextColumn("股數"),
+                    '總計(TWD)': st.column_config.NumberColumn("總計", format="$%d")
+                }
+                for m_col in month_axis:
+                    col_cfg[m_col] = st.column_config.NumberColumn(m_col, format="$%d")
+
+                st.dataframe(pivot_df, use_container_width=True, hide_index=True, column_config=col_cfg, height=420)
+        else:
+            st.info("ℹ️ 所選區間下尚無配息發放紀錄。")
+    else:
+        st.info("ℹ️ 目前持股清單中尚無歷史配息資料。")
+
+# ------------------------------------------
+# TAB 3: 技術亮點摘要 (100% 同步 PC 版 MA5/MA10 短線四大區塊與波段 Top 10)
+# ------------------------------------------
+with tab_hl:
+    df_db = load_technical_db()
+    
+    if df_db.empty:
+        st.warning("⚠️ 尚未讀取到 `Technical_DB` 資料庫。")
+    else:
+        try:
+            for col in ['bull_score', 'bear_score']:
+                if col not in df_db.columns: df_db[col] = 0
+                df_db[col] = pd.to_numeric(df_db[col], errors='coerce').fillna(0)
+                
+            if '_raw_pe' not in df_db.columns: df_db['_raw_pe'] = np.nan
+            df_db['_raw_pe'] = pd.to_numeric(df_db['_raw_pe'], errors='coerce')
+            
+            for col in ['action', 'tags', '_name', '_sym', '標的', '策略', 'short_profit_take']:
+                if col not in df_db.columns: df_db[col] = ""
+                df_db[col] = df_db[col].astype(str).replace(['nan', 'None'], '').fillna("")
+                
+            def get_52w_pos(x):
+                try: return float(str(x).replace('%', '').strip())
+                except: return 50.0
+            if '52週位置' in df_db.columns:
+                df_db['pos_52w_val'] = df_db['52週位置'].apply(get_52w_pos)
+            else: df_db['pos_52w_val'] = 50.0
+
+            strategy_map = {}
+            for item in PORTFOLIO_TW:
+                t = str(item.get('Ticker', '')).strip().upper()
+                s = str(item.get('策略', '')).strip()
+                if t:
+                    strategy_map[t] = s
+                    strategy_map[get_yf_ticker_tw(t)] = s
+            for item in PORTFOLIO_US:
+                t = str(item.get('Ticker', '')).strip().upper()
+                s = str(item.get('策略', '')).strip()
+                if t: strategy_map[t] = s
+
+            def resolve_strategy(row):
+                sym = str(row.get('_sym', '')).strip().upper()
+                clean_sym = sym.split('.')[0]
+                if sym in strategy_map and strategy_map[sym]: return strategy_map[sym]
+                if clean_sym in strategy_map and strategy_map[clean_sym]: return strategy_map[clean_sym]
+                return str(row.get('策略', '')).strip()
+
+            df_db['策略'] = df_db.apply(resolve_strategy, axis=1)
             df_db['顯示名稱'] = df_db.apply(lambda r: format_display_name(r.get('_name'), r.get('_sym')), axis=1)
 
-            is_short = df_db['策略'].str.contains('短', case=False, na=False)
-            df_short, df_long = df_db[is_short].copy(), df_db[~is_short].copy()
+            target_options = {}
+            for _, row in df_db.iterrows():
+                sym = str(row.get('_sym', '')).strip()
+                disp_name = row.get('顯示名稱', '')
+                if sym and sym.lower() not in ['nan', 'none', '']:
+                    target_options[disp_name] = sym
 
-            def format_mobile_items(sub_df):
-                if sub_df.empty: return "> 👻 無符合標的"
+            def format_strict_mobile_items(sub_df):
+                if sub_df.empty: return "> 👻 目前無符合嚴格條件標的，皆已過濾隱藏。"
                 res = ""
                 for _, r in sub_df.iterrows():
-                    pe = r.get('_raw_pe')
-                    pe_str = f"PE:{float(pe):.1f}" if pd.notna(pe) else "PE:無"
-                    b_s, br_s = int(r.get('bull_score', 0)), int(r.get('bear_score', 0))
-                    res += f"- **{r.get('顯示名稱', '')}** (多:{b_s} 空:{br_s} | {pe_str})\n  - `[{r.get('tags', '')}]`\n"
+                    pe_val = r.get('_raw_pe')
+                    try:
+                        pe_str = f"PE:{float(pe_val):.1f}" if pd.notna(pe_val) else "PE:無"
+                    except:
+                        pe_str = "PE:無"
+                    
+                    bull_s = int(r.get('bull_score', 0))
+                    bear_s = int(r.get('bear_score', 0))
+                    tags_str = r.get('tags', '')
+                    name_disp = r.get('顯示名稱', '未知')
+                    
+                    res += f"- **{name_disp}** (多:{bull_s} 空:{bear_s} | {pe_str})\n  - `[{tags_str}]`\n"
                 return res
 
-            st.markdown("#### ⚡ 短線區 (MA5/MA10/創高)")
+            df_db['tags_str'] = df_db['tags'].astype(str)
+            is_short_term = df_db['策略'].str.contains('短', case=False, na=False)
+            df_short = df_db[is_short_term].copy()
+            df_normal = df_db[~is_short_term].copy()
+
+            # ==========================================================
+            # ⚡ 短線進出專區：全面同步 PC 版 MA5 / MA10 敏感判定與移動停利四大區塊
+            # ==========================================================
             if not df_short.empty:
-                s_bull_cond = df_short['tags_str'].str.contains('創20日|創50日', regex=True) | ((df_short['bull_score'] >= 2) & (df_short['bear_score'] == 0))
-                s_bear_cond = df_short['tags_str'].str.contains('破20日|破50日', regex=True) | ((df_short['bear_score'] >= 2) & (df_short['bull_score'] == 0))
-                df_s_bull = df_short[s_bull_cond]
-                df_s_bear = df_short[s_bear_cond]
-                st.success(f"**🚀 偏多/創高動能**\n{format_mobile_items(df_s_bull)}")
-                st.error(f"**🩸 偏空/破底風險**\n{format_mobile_items(df_s_bear)}")
-            else: st.info("無短線標的。")
-
-            st.divider()
-            st.markdown("#### 📈 波段投資 (Top 10)")
-            
-            l_bull_cond = df_long['tags_str'].str.contains('創52週收盤高', regex=True) | ((df_long['bull_score'] >= 3) & df_long['tags_str'].str.contains('週KD低檔金叉|週MACD零下金叉', regex=True)) | ((df_long['bull_score'] >= 3) & (df_long['bear_score'] == 0))
-            l_bear_cond = df_long['tags_str'].str.contains('破52週收盤低', regex=True) | ((df_long['bear_score'] >= 3) & df_long['tags_str'].str.contains('週KD高檔死叉|週MACD零上死叉', regex=True)) | ((df_long['bear_score'] >= 3) & (df_long['bull_score'] == 0))
-            
-            df_l_bull = df_long[l_bull_cond].copy()
-            df_l_bear = df_long[l_bear_cond].copy()
-            
-            if not df_l_bull.empty:
-                df_l_bull['sort'] = df_l_bull['bull_score'] - df_l_bull['bear_score']
-                df_l_bull = df_l_bull.sort_values(by=['市場', 'sort', '_raw_pe'], ascending=[False, False, True]).groupby('市場').head(10)
-            if not df_l_bear.empty:
-                df_l_bear['sort'] = df_l_bear['bear_score'] - df_l_bear['bull_score']
-                df_l_bear = df_l_bear.sort_values(by=['市場', 'sort', '_raw_pe'], ascending=[False, False, True]).groupby('市場').head(10)
-
-            st.success(f"**🚀 長多波段 / 攻擊轉折**\n{format_mobile_items(df_l_bull)}")
-            st.error(f"**🛑 波段轉弱 / 長期風險**\n{format_mobile_items(df_l_bear)}")
-        else: st.warning("未讀取到 Technical_DB。")
-
-with tab_comp:
-    st.markdown("### 🆚 多檔走勢比較")
-    opts = {format_display_name(r.get('名稱'), r.get('Ticker')): get_yf_ticker_tw(r.get('Ticker', '')) for r in PORTFOLIO_TW if r.get('Ticker')}
-    opts.update({format_display_name(r.get('名稱'), r.get('Ticker')): str(r.get('Ticker', '')).strip() for r in PORTFOLIO_US if r.get('Ticker')})
-    
-    if opts:
-        tgts = st.multiselect("選標的(最多4檔)", list(opts.keys()), max_selections=4)
-        if tgts:
-            with st.spinner("載入數據..."):
-                pcts = {}
-                for t in tgts:
-                    try:
-                        h = yf.Ticker(opts[t]).history(period="1y")
-                        if not h.empty:
-                            s = h['Close'].dropna()
-                            if not s.empty and s.iloc[0] > 0: pcts[t] = ((s / s.iloc[0]) - 1) * 100
-                    except: pass
-                if pcts:
-                    df_p = pd.DataFrame(pcts).ffill()
-                    fig = px.line(df_p)
-                    fig.update_layout(height=250, margin=dict(t=0,b=0,l=0,r=0), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-                    st.plotly_chart(fig, use_container_width=True)
-
-            st.divider()
-            df_etf = load_etf_holdings()
-            if not df_etf.empty and len(df_etf.columns) >= 3:
-                ec, nc, wc = df_etf.columns[0], df_etf.columns[1], df_etf.columns[2]
-                for t in tgts:
-                    c_code = opts[t].split('.')[0]
-                    sub = df_etf[df_etf[ec].astype(str).str.replace(r'\.TW.*', '', regex=True) == c_code].copy()
-                    if not sub.empty:
-                        sub[wc] = pd.to_numeric(sub[wc].astype(str).str.replace(r'[^\d.-]', '', regex=True), errors='coerce')
-                        sub = sub.dropna(subset=[wc]).sort_values(by=wc, ascending=False).drop_duplicates(subset=[nc]).head(10)
-                        st.markdown(f"**📌 {t} (Top10: {sub[wc].sum():.2f}%)**")
-                        sub[wc] = sub[wc].apply(lambda x: f"{x:.2f}%")
-                        st.dataframe(sub[[nc, wc]].rename(columns={nc:"成分", wc:"%"}), hide_index=True, use_container_width=True)
-            else: st.caption("無 ETF 庫資料。")
-
-with tab2:
-    if 'df_db' in locals() and not df_db.empty:
-        st.dataframe(df_db[["顯示名稱", "狀態警示"]], hide_index=True, use_container_width=True, height=300)
-        sel = st.selectbox("看線圖", df_db["顯示名稱"].tolist())
-        if sel:
-            sym = df_db[df_db["顯示名稱"] == sel]['_sym'].iloc[0]
-            df_c = get_single_stock_chart_data(sym)
-            if df_c is not None:
-                df_c = df_c.tail(80)
-                fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3])
-                fig.add_trace(go.Scatter(x=df_c.index, y=df_c['Close'], name='價'), row=1, col=1)
-                fig.add_trace(go.Scatter(x=df_c.index, y=df_c['MA20'], name='M20'), row=1, col=1)
-                fig.add_trace(go.Scatter(x=df_c.index, y=df_c['K_d'], name='K'), row=2, col=1)
-                fig.add_trace(go.Scatter(x=df_c.index, y=df_c['D_d'], name='D'), row=2, col=1)
-                fig.update_layout(height=350, margin=dict(t=0,b=0,l=0,r=0), showlegend=False)
-                st.plotly_chart(fig, use_container_width=True)
-
-with tab3:
-    st.markdown("### 🏆 績效總覽")
-    with st.spinner("計算中..."):
-        br = get_benchmark_returns()
-        res_list = []
-        for i in PORTFOLIO_TW:
-            if i.get('Ticker'): res_list.append(get_perf_div_data(get_yf_ticker_tw(i['Ticker']), i['Ticker'], '台股', br))
-        for i in PORTFOLIO_US:
-            if i.get('Ticker'): res_list.append(get_perf_div_data(i['Ticker'], i['Ticker'], '美股', br))
-        
-        res_list = [r for r in res_list if r]
-        if res_list:
-            st.dataframe(
-                pd.DataFrame(res_list)[["代號", "收盤價", "近一季含息報酬", "近一年含息報酬", "近一年殖利率"]],
-                hide_index=True, use_container_width=True, height=400,
-                column_config={"近一季含息報酬": st.column_config.NumberColumn("季(%)", format="%+.1f"), "近一年含息報酬": st.column_config.NumberColumn("年(%)", format="%+.1f"), "近一年殖利率": st.column_config.NumberColumn("殖利率", format="%.1f")}
-            )
-
-with tab_etf:
-    st.markdown("### 🧩 ETF 持股")
-    df_etf = load_etf_holdings()
-    if not df_etf.empty:
-        ec, nc, wc = df_etf.columns[0], df_etf.columns[1], df_etf.columns[2]
-        opts = [x for x in df_etf[ec].dropna().unique() if x.lower() not in ['etf', 'nan']]
-        sel = st.selectbox("選 ETF", opts)
-        if sel:
-            sub = df_etf[df_etf[ec].astype(str).str.strip() == sel].copy()
-            sub[wc] = pd.to_numeric(sub[wc].astype(str).str.replace(r'[^\d.-]', '', regex=True), errors='coerce')
-            sub = sub.dropna(subset=[wc]).drop_duplicates(subset=[nc]).sort_values(by=wc, ascending=True).tail(10)
-            if not sub.empty:
-                st.caption(f"Top10合: {sub[wc].sum():.2f}%")
-                fig = px.bar(sub, x=wc, y=nc, orientation='h', text_auto='.2f')
-                fig.update_layout(height=350, margin=dict(t=0,b=0,l=0,r=0), yaxis_title=None, xaxis_title=None)
-                st.plotly_chart(fig, use_container_width=True)
-
-with tab4:
-    @st.fragment
-    def manage_mobile_journal():
-        st.markdown("### 📖 看盤心得")
-        dj = load_trading_journal()
-        today = datetime.now().strftime('%Y-%m-%d')
-        tm = datetime.now().strftime('%H:%M:%S')
-        
-        exist_n = ""
-        if not dj.empty and 'Date' in dj.columns and today in dj['Date'].values:
-            exist_n = str(dj.loc[dj['Date']==today, 'Notes'].iloc[0])
-            
-        with st.form("j_form"):
-            txt = st.text_area("紀錄:", value=exist_n if exist_n!='nan' else "", height=120)
-            if st.form_submit_button("💾 儲存"):
-                if today in dj['Date'].values:
-                    idx = dj.index[dj['Date']==today].tolist()[0]
-                    dj.at[idx, 'Notes'] = txt
-                    dj.at[idx, 'Last_Updated'] = tm
-                else:
-                    dj = pd.concat([dj, pd.DataFrame([{'Date': today, 'Notes': txt, 'Last_Updated': tm}])], ignore_index=True)
-                conn.update(worksheet="Trading_Journal", data=dj.fillna(""))
-                st.cache_data.clear()
-                st.rerun()
+                profit_take_kw = '破5日線|破MA5|破10日線|破MA10|10日高點回落|高檔回落|高檔鈍化結束|高檔破MA5|高檔破五日線|短線減碼|短線停利|短線出場|鎖利'
+                has_pt_flag = df_short['short_profit_take'].astype(str).str.lower().isin(['true', '1', 'yes'])
+                has_pt_tag = df_short['tags_str'].str.contains(profit_take_kw, regex=True)
                 
-        if not dj.empty:
-            for _, r in dj.sort_values(by='Date', ascending=False).head(5).iterrows():
-                with st.expander(f"📅 {r.get('Date', '')}"): st.write(r.get('Notes', ''))
-    manage_mobile_journal()
+                severe_bear_kw = '三線空頭|連3日破月線|實體跌破月線|跌破月季線|破20日收盤低|破50日收盤低|破20日低|破50日低'
+                is_severe_bear = df_short['tags_str'].str.contains(severe_bear_kw, regex=True)
+                
+                ma5_bull_kw = '三線多頭|MA5>MA10|短均金叉|五日十日金叉|站回MA5|站上MA5|回後買上漲|剛站上月線|創20日收盤高|創50日收盤高|創20日高|創50日高'
+                has_ma5_bull = df_short['tags_str'].str.contains(ma5_bull_kw, regex=True)
 
-with tab5:
-    st.markdown("### 📝 管理清單")
-    @st.fragment
-    def manage_tw():
-        with st.form("tw_form"):
-            tw_ed = st.data_editor(df_tw, num_rows="dynamic", use_container_width=True)
-            if st.form_submit_button("💾 存台股"):
-                tw_ed['Ticker'] = tw_ed['Ticker'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).apply(lambda x: x.zfill(4) if x.isdigit() and len(x)<4 else x)
-                conn.update(worksheet="TW_Portfolio", data=tw_ed[~tw_ed['Ticker'].str.lower().isin(['nan', ''])].fillna(""))
-                st.cache_data.clear(); st.rerun()
-    manage_tw()
+                short_pt_cond = (has_pt_flag | has_pt_tag) & (~is_severe_bear)
+                short_bull_cond = (~short_pt_cond) & (~is_severe_bear) & (has_ma5_bull | ((df_short['bull_score'] >= 2) & (df_short['bear_score'] == 0)))
+                short_bear_cond = (~short_pt_cond) & (is_severe_bear | ((df_short['bear_score'] >= 2) & (df_short['bear_score'] > df_short['bull_score'])))
+                short_cons_cond = (~short_bull_cond) & (~short_pt_cond) & (~short_bear_cond) & df_short['tags_str'].str.contains('20日窄幅盤整')
+
+                df_short_bull = df_short[short_bull_cond].copy()
+                df_short_pt = df_short[short_pt_cond].copy()
+                df_short_bear = df_short[short_bear_cond].copy()
+                df_short_cons = df_short[short_cons_cond].copy()
+
+                df_short_bull['sort_score'] = df_short_bull['bull_score'] - df_short_bull['bear_score']
+                df_short_pt['sort_score'] = df_short_pt['bear_score'] - df_short_pt['bull_score']
+                df_short_bear['sort_score'] = df_short_bear['bear_score'] - df_short_bear['bull_score']
+                
+                df_short_bull = df_short_bull.sort_values(by=['sort_score', '_raw_pe'], ascending=[False, True]).head(10)
+                df_short_pt = df_short_pt.sort_values(by=['sort_score', '_raw_pe'], ascending=[False, True]).head(10)
+                df_short_bear = df_short_bear.sort_values(by=['sort_score', '_raw_pe'], ascending=[False, True]).head(10)
+                df_short_cons = df_short_cons.sort_values(by=['_raw_pe'], ascending=[True]).head(10)
+
+            # ==========================================================
+            # 📈 波段與長期投資專區 (Top 10)
+            # ==========================================================
+            long_bull_cond = df_normal['tags_str'].str.contains('創52週收盤高', regex=True) | ((df_normal['bull_score'] >= 3) & df_normal['tags_str'].str.contains('週KD低檔金叉|週MACD零下金叉', regex=True)) | ((df_normal['bull_score'] >= 3) & (df_normal['bear_score'] == 0))
+            long_bear_cond = df_normal['tags_str'].str.contains('破52週收盤低', regex=True) | ((df_normal['bear_score'] >= 3) & df_normal['tags_str'].str.contains('週KD高檔死叉|週MACD零上死叉', regex=True)) | ((df_normal['bear_score'] >= 3) & (df_normal['bull_score'] == 0))
+            long_base_cond = (~long_bull_cond) & (~long_bear_cond) & (~df_normal['tags_str'].str.contains('創52週|破52週', regex=True)) & (df_normal['pos_52w_val'] <= 30) & (abs(df_normal['bull_score'] - df_normal['bear_score']) <= 1)
+
+            df_long_bull = df_normal[long_bull_cond].copy()
+            df_long_bear = df_normal[long_bear_cond].copy()
+            df_long_base = df_normal[long_base_cond].copy()
+
+            df_long_bull['sort_score'] = df_long_bull['bull_score'] - df_long_bull['bear_score']
+            df_long_bear['sort_score'] = df_long_bear['bear_score'] - df_long_bull['bull_score']
+            
+            df_long_bull = df_long_bull.sort_values(by=['sort_score', '_raw_pe'], ascending=[False, True]).head(10)
+            df_long_bear = df_long_bear.sort_values(by=['sort_score', '_raw_pe'], ascending=[False, True]).head(10)
+            df_long_base = df_long_base.sort_values(by=['_raw_pe'], ascending=[True]).head(10)
+
+            st.markdown("### 🎯 技術亮點與警示摘要")
+            
+            st.markdown("#### ⚡ 短線進出 (MA5 / MA10 敏感均線與停利)")
+            if not df_short.empty:
+                with st.container():
+                    st.success(f"**🚀 短線攻擊 / 續抱區 (站穩 MA5/MA10)**\n\n{format_strict_mobile_items(df_short_bull)}")
+                    st.warning(f"**💰 短線停利 / 減碼警戒 (破 MA5/MA10 或高點回落)**\n\n{format_strict_mobile_items(df_short_pt)}")
+                    st.error(f"**🩸 短線破位 / 停損區 (破月線 / 三線空頭)**\n\n{format_strict_mobile_items(df_short_bear)}")
+                    st.info(f"**⚖️ 窄幅壓縮 / 伏擊區**\n\n{format_strict_mobile_items(df_short_cons)}")
+            else:
+                st.info("尚無短線標的。請於「📝管理」分頁之「策略」欄位填寫『短線』。")
+
+            st.divider()
+
+            st.markdown("#### 📈 波段與長期投資 (Top 10)")
+            with st.container():
+                st.success(f"**🚀 長多波段 / 攻擊轉折**\n\n{format_strict_mobile_items(df_long_bull)}")
+                st.error(f"**🛑 波段轉弱 / 長期風險**\n\n{format_strict_mobile_items(df_long_bear)}")
+                st.info(f"**⚖️ 長線築底 / 壓縮沉澱**\n\n{format_strict_mobile_items(df_long_base)}")
+                
+        except Exception as e:
+            st.error(f"摘要產生錯誤，請檢查資料庫：{e}")
+
+# ------------------------------------------
+# TAB 4: 多檔走勢比較 
+# ------------------------------------------
+with tab_comp:
+    st.markdown("### 🆚 標的走勢比較")
     
-    @st.fragment
-    def manage_us():
-        with st.form("us_form"):
-            us_ed = st.data_editor(df_us, num_rows="dynamic", use_container_width=True)
-            if st.form_submit_button("💾 存美股"):
-                us_ed['Ticker'] = us_ed['Ticker'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
-                conn.update(worksheet="US_Portfolio", data=us_ed[~us_ed['Ticker'].str.lower().isin(['nan', ''])].fillna(""))
-                st.cache_data.clear(); st.rerun()
-    manage_us()
+    comp_options = {}
+    for item in PORTFOLIO_TW:
+        sym_raw = str(item.get('Ticker', '')).strip()
+        if sym_raw and sym_raw.lower() not in ['nan', 'none', '']:
+            sym = get_yf_ticker_tw(sym_raw)
+            disp_name = format_display_name(item.get('名稱'), sym_raw)
+            comp_options[disp_name] = sym
+            
+    for item in PORTFOLIO_US:
+        sym_raw = str(item.get('Ticker', '')).strip()
+        if sym_raw and sym_raw.lower() not in ['nan', 'none', '']:
+            disp_name = format_display_name(item.get('名稱'), sym_raw)
+            comp_options[disp_name] = sym_raw
+            
+    if comp_options:
+        all_options_list = list(comp_options.keys())
+        comp_targets = st.multiselect("選擇標的 (最多4檔)：", options=all_options_list, max_selections=4, key="m_comp_ms")
+        comp_period = st.selectbox("比較期間", ["半年", "一年", "三年"], index=1)
+            
+        if comp_targets:
+            with st.spinner("載入比較數據中..."):
+                period_map = {"半年": "6mo", "一年": "1y", "三年": "3y"}
+                yf_period = period_map[comp_period]
+                
+                comp_pct_dict = {}
+                for tgt in comp_targets:
+                    sym = comp_options[tgt]
+                    try:
+                        hist = yf.Ticker(sym).history(period=yf_period, auto_adjust=True)
+                        if not hist.empty and 'Close' in hist.columns:
+                            s = hist['Close'].dropna()
+                            if len(s) > 0:
+                                s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+                                s = s[~s.index.duplicated(keep='last')]
+                                first_p = float(s.iloc[0])
+                                if first_p > 0:
+                                    comp_pct_dict[tgt] = ((s / first_p) - 1) * 100
+                    except: pass
+                
+                if comp_pct_dict:
+                    df_comp_pct = pd.DataFrame(comp_pct_dict).ffill().bfill()
+                    if not df_comp_pct.empty:
+                        fig_comp = px.line(df_comp_pct, x=df_comp_pct.index, y=df_comp_pct.columns, labels={'value': '含息報酬(%)'})
+                        fig_comp.update_layout(hovermode="x unified", margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1), xaxis_title=None)
+                        st.plotly_chart(fig_comp, use_container_width=True)
+                    else: st.warning("無足夠數據繪圖。")
+                else: st.warning("無法取得歷史資料。")
+
+            st.divider()
+            st.markdown("### 🧩 Top 10 核心持股比對")
+            with st.spinner("讀取當月 ETF 資料庫中..."):
+                df_etf_comp_db = load_etf_holdings()
+
+            if not df_etf_comp_db.empty and len(df_etf_comp_db.columns) >= 3:
+                etf_c = df_etf_comp_db.columns[0]
+                name_c = df_etf_comp_db.columns[1]
+                weight_c = df_etf_comp_db.columns[2]
+                
+                # 手機版專屬上下垂直堆疊排版
+                for tgt in comp_targets:
+                    st.markdown(f"#### 📌 {tgt}")
+                    sym = comp_options[tgt]
+                    clean_code = sym.split('.')[0]
+                    
+                    db_etf_codes = df_etf_comp_db[etf_c].astype(str).str.strip().str.upper()
+                    db_etf_codes = db_etf_codes.str.replace(r'\.TW.*', '', regex=True)
+                    db_etf_codes = db_etf_codes.str.replace(r'\.TWO.*', '', regex=True)
+                    
+                    sub_df = df_etf_comp_db[db_etf_codes == clean_code].copy()
+                    
+                    if not sub_df.empty:
+                        sub_df[name_c] = sub_df[name_c].astype(str).str.strip()
+                        sub_df[weight_c] = sub_df[weight_c].astype(str).str.replace(r'%', '', regex=True)
+                        sub_df[weight_c] = sub_df[weight_c].str.replace(r'[^\d.-]', '', regex=True)
+                        sub_df[weight_c] = pd.to_numeric(sub_df[weight_c], errors='coerce')
+                        sub_df = sub_df.dropna(subset=[weight_c])
+                        
+                        sub_df = sub_df.drop_duplicates(subset=[name_c], keep='last').sort_values(by=weight_c, ascending=False).head(10)
+                        
+                        if not sub_df.empty:
+                            top10_sum = sub_df[weight_c].sum()
+                            st.caption(f"**Top 10 合計：{top10_sum:.2f}%**")
+                            disp_df = sub_df[[name_c, weight_c]].copy()
+                            disp_df.columns = ["成分股", "權重(%)"]
+                            disp_df["權重(%)"] = disp_df["權重(%)"].apply(lambda x: f"{x:.2f}%")
+                            st.dataframe(disp_df, hide_index=True, use_container_width=True)
+                        else: st.caption("無有效權重數值。")
+                    else: st.caption("未收錄成分股資料。")
+                    st.write("") 
+            else: st.caption("無法連線 ETF 資料庫。")
+    else: st.info("清單中無有效標的。")
+
+# ------------------------------------------
+# TAB 5: 技術清單與線圖 (含紫色 MA5)
+# ------------------------------------------
+with tab2:
+    with st.expander("💡 MA5/MA10 實戰與狀態警示規則說明", expanded=False):
+        st.markdown("""
+        * **[🚀 短線攻擊 / 續抱]**：三線多頭 (`MA5 > MA10 > MA20`)、短均金叉或回後買上漲站穩 `MA5`。
+        * **[💰 短線停利 / 減碼警戒]**：跌破 `MA5`（減碼 1/2）、跌破 `MA10`（短線出場）或自 10 日高點回落 ≥ 4.5% 鎖利。
+        * **[🩸 短線破位 / 停損]**：三線空頭 (`MA5 < MA10 < MA20`)、連 3 日破月線或破收盤低點。
+        * **[🚀 強勢買進 / 🛑 強制賣出]**：波段多空評分 ≥ 3 且搭配週 KD / 週 MACD 轉折訊號。
+        """)
+        
+    if 'df_db' in locals() and not df_db.empty: 
+        display_cols = ["顯示名稱", "策略", "狀態警示", "收盤價", "52週位置"]
+        display_cols = [c for c in display_cols if c in df_db.columns]
+        st.dataframe(
+            df_db[display_cols], 
+            use_container_width=True, 
+            hide_index=True, 
+            height=350,
+            column_config={
+                "顯示名稱": st.column_config.TextColumn("標的"),
+                "策略": st.column_config.TextColumn("策略", width="small"),
+                "狀態警示": st.column_config.TextColumn("🚨 狀態標籤與動作", width="large")
+            }
+        )
+
+    st.divider()
+    selected_name = st.selectbox("查看詳細線圖 (含 MA5 / MA10 / MA20 / 季線)：", options=list(target_options.keys()) if 'target_options' in locals() and target_options else [])
+    if selected_name:
+        sym = target_options[selected_name]
+        with st.spinner("載入圖表中..."):
+            df_chart = get_single_stock_chart_data(sym)
+            if df_chart is not None and not df_chart.empty:
+                df_plot = df_chart.tail(90) 
+                fig_tech = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.05, row_heights=[0.7, 0.3])
+                
+                if 'Open' in df_plot.columns and 'High' in df_plot.columns and 'Low' in df_plot.columns:
+                    fig_tech.add_trace(go.Candlestick(x=df_plot.index, open=df_plot['Open'], high=df_plot['High'], low=df_plot['Low'], close=df_plot['Close'], name='K線', increasing_line_color='red', decreasing_line_color='green'), row=1, col=1)
+                else:
+                    fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['Close'], mode='lines', name='收盤價'), row=1, col=1)
+                
+                if 'MA5' in df_plot.columns:
+                    fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['MA5'], line=dict(color='#9b59b6', width=1.5), name='MA5'), row=1, col=1)
+                fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['MA10'], line=dict(color='#f1c40f', width=1.5), name='MA10'), row=1, col=1)
+                fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['MA20'], line=dict(color='#3498db', width=1.5), name='MA20'), row=1, col=1)
+                if '季線' in df_plot.columns:
+                    fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['季線'], line=dict(color='#e67e22', width=1.5), name="季線"), row=1, col=1)
+                
+                if 'K_d' in df_plot.columns:
+                    fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['K_d'], line=dict(color='blue', width=1.2), name='K'), row=2, col=1)
+                    fig_tech.add_trace(go.Scatter(x=df_plot.index, y=df_plot['D_d'], line=dict(color='orange', width=1.2), name='D'), row=2, col=1)
+                    
+                fig_tech.update_layout(
+                    xaxis_rangeslider_visible=False, 
+                    height=430, 
+                    margin=dict(t=15, b=10, l=5, r=5), 
+                    legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0)
+                )
+                st.plotly_chart(fig_tech, use_container_width=True)
+
+# ------------------------------------------
+# TAB 6: 績效與股息追蹤 (同步證交所官方即時報價與日漲跌)
+# ------------------------------------------
+with tab3:
+    st.markdown("所有標的之當日真實漲跌、含息報酬率與財報指標。")
+    with st.spinner("計算即時漲跌與績效中..."):
+        bench_returns = get_benchmark_returns()
+        perf_results = []
+        scan_list = []
+        
+        for item in PORTFOLIO_TW:
+            t = str(item.get('Ticker', '')).strip()
+            if t and t.lower() not in ['nan', 'none', '']: 
+                scan_list.append((get_yf_ticker_tw(t), t, '台股', item.get('名稱', '')))
+                
+        for item in PORTFOLIO_US:
+            t = str(item.get('Ticker', '')).strip()
+            if t and t.lower() not in ['nan', 'none', '']: 
+                scan_list.append((t, t, '美股', item.get('名稱', '')))
+                
+        for sym, display_ticker, market, raw_name in scan_list:
+            disp_name = format_display_name(raw_name, display_ticker)
+            clean_code = display_ticker.upper().replace('.TWO', '').replace('.TW', '')
+            twse_q = twse_quotes_map.get(clean_code) if market == '台股' else None
+            
+            res = get_perf_div_data(sym, display_ticker, market, bench_returns, disp_name, twse_q)
+            if res: perf_results.append(res)
+                
+        if perf_results:
+            df_perf = pd.DataFrame(perf_results)
+            display_cols = ["顯示名稱", "收盤價", "日漲跌(%)", "近一個月含息報酬", "近一季含息報酬", "近半年含息報酬", "近一年含息報酬", "相對大盤", "近一年殖利率", "總配息金額", "ROE"]
+            display_cols = [c for c in display_cols if c in df_perf.columns]
+            
+            if not df_perf.empty:
+                st.dataframe(
+                    df_perf[display_cols],
+                    use_container_width=True,
+                    column_config={
+                        "顯示名稱": st.column_config.TextColumn("標的"),
+                        "收盤價": st.column_config.NumberColumn("收盤", format="%.2f"),
+                        "日漲跌(%)": st.column_config.NumberColumn("日漲跌(%)", format="%+.2f"),
+                        "近一個月含息報酬": st.column_config.NumberColumn("近一月(%)", format="%+.1f"),
+                        "近一季含息報酬": st.column_config.NumberColumn("近一季(%)", format="%+.1f"),
+                        "近半年含息報酬": st.column_config.NumberColumn("近半年(%)", format="%+.1f"),
+                        "近一年含息報酬": st.column_config.NumberColumn("近一年(%)", format="%+.1f"),
+                        "相對大盤": st.column_config.NumberColumn("對大盤(%)", format="%+.1f"),
+                        "近一年殖利率": st.column_config.NumberColumn("殖利率(%)", format="%.1f"),
+                        "總配息金額": st.column_config.NumberColumn("年配息", format="%.2f"),
+                        "ROE": st.column_config.NumberColumn("ROE(%)", format="%.1f")
+                    },
+                    hide_index=True, height=480
+                )
+            else:
+                st.info("尚無可顯示的績效資料。")
+
+# ------------------------------------------
+# TAB 7: ETF 持股 
+# ------------------------------------------
+with tab_etf:
+    st.markdown("### 🧩 ETF Top 10 成分股")
+    
+    with st.spinner("載入當月 ETF 資料庫中..."):
+        df_etf_db = load_etf_holdings()
+
+    if df_etf_db.empty:
+        st.warning("⚠️ 無法讀取 ETF 試算表，或當月資料尚未建立。")
+    else:
+        etf_col = df_etf_db.columns[0]
+        name_col = df_etf_db.columns[1]
+        weight_col = df_etf_db.columns[2]
+        
+        raw_etfs = df_etf_db[etf_col].dropna().astype(str).str.strip().unique().tolist()
+        etf_options = [x for x in raw_etfs if x and x.lower() not in ['etf', 'etf代號', 'ticker', 'nan', 'none'] and '代號' not in x]
+        
+        if etf_options:
+            selected_etf = st.selectbox("👉 選擇要查詢的 ETF：", options=etf_options, key="m_etf_select")
+            if selected_etf:
+                df_show = df_etf_db[df_etf_db[etf_col].astype(str).str.strip() == selected_etf].copy()
+                try:
+                    plot_df = df_show.copy()
+                    plot_df[name_col] = plot_df[name_col].astype(str).str.strip()
+                    plot_df = plot_df.drop_duplicates(subset=[name_col], keep='last')
+                    
+                    plot_df[weight_col] = plot_df[weight_col].astype(str).str.replace(r'%', '', regex=True)
+                    plot_df[weight_col] = plot_df[weight_col].str.replace(r'[^\d.-]', '', regex=True)
+                    plot_df[weight_col] = pd.to_numeric(plot_df[weight_col], errors='coerce')
+                    plot_df = plot_df.dropna(subset=[weight_col]).sort_values(by=weight_col, ascending=False).head(10)
+                    
+                    if not plot_df.empty:
+                        top10_sum = plot_df[weight_col].sum()
+                        st.markdown(f"#### 🎯 Top 10 合計： **{top10_sum:.2f}%**")
+                        
+                        plot_df_top10 = plot_df.sort_values(by=weight_col, ascending=True)
+                        plot_df_top10['文字標籤'] = plot_df_top10[weight_col].apply(lambda x: f"{x:.2f}%")
+                        
+                        fig_etf = px.bar(plot_df_top10, x=weight_col, y=name_col, orientation='h', title=f"{selected_etf} 核心持股", text='文字標籤')
+                        fig_etf.update_traces(textposition='outside')
+                        fig_etf.update_yaxes(type='category') 
+                        fig_etf.update_layout(height=400, yaxis_title=None, xaxis_title="%", margin=dict(l=10, r=10, t=30, b=10))
+                        st.plotly_chart(fig_etf, use_container_width=True)
+                except Exception as ex:
+                    st.warning(f"圖表繪製發生錯誤：{ex}")
+                st.dataframe(df_show, hide_index=True, use_container_width=True)
+
+# ------------------------------------------
+# TAB 8: 每日快報
+# ------------------------------------------
+with tab_report:
+    st.markdown("### 📰 每日 Top 10 投資快報")
+    
+    with st.spinner("載入快報資料中..."):
+        df_report = load_daily_report()
+        
+        if not df_report.empty:
+            required_cols = ['執行日期', '市場', '排名', '代號', '公司', '收盤價', '日變動%', '技術訊號', '公開研究／新聞', '來源連結', '50字摘要']
+            for c in required_cols:
+                if c not in df_report.columns:
+                    df_report[c] = ""
+
+            valid_dates = [d for d in df_report['執行日期'].unique() if str(d).strip() != '']
+            dates = sorted(valid_dates, reverse=True)
+            markets = [m for m in df_report['市場'].unique() if str(m).strip() != '']
+            
+            if dates:
+                col_f1, col_f2 = st.columns(2)
+                with col_f1:
+                    sel_date = st.selectbox("選擇日期", options=dates, key="m_rep_date")
+                with col_f2:
+                    sel_market = st.selectbox("選擇市場", options=["全部"] + markets, key="m_rep_mkt")
+                    
+                filtered_df = df_report[df_report['執行日期'] == sel_date]
+                if sel_market != "全部":
+                    filtered_df = filtered_df[filtered_df['市場'] == sel_market]
+                
+                disp_df = filtered_df[['市場', '排名', '代號', '公司', '收盤價', '日變動%', '技術訊號', '50字摘要', '來源連結']].copy()
+                disp_df['收盤價'] = pd.to_numeric(disp_df['收盤價'], errors='coerce')
+                disp_df['日變動%'] = pd.to_numeric(disp_df['日變動%'], errors='coerce')
+                disp_df['排名'] = pd.to_numeric(disp_df['排名'], errors='coerce')
+                disp_df['來源連結'] = disp_df['來源連結'].apply(lambda x: x if str(x).startswith('http') else None)
+                
+                st.dataframe(
+                    disp_df,
+                    use_container_width=True,
+                    column_config={
+                        "來源連結": st.column_config.LinkColumn("連結", display_text="🔗閱讀"),
+                        "日變動%": st.column_config.NumberColumn("漲跌(%)", format="%+.2f"),
+                        "收盤價": st.column_config.NumberColumn("收盤", format="%.2f"),
+                        "排名": st.column_config.NumberColumn("名次", format="%d"),
+                        "50字摘要": st.column_config.TextColumn("摘要", width="medium"),
+                    },
+                    hide_index=True,
+                    height=480
+                )
+            else:
+                st.info("目前快報資料庫中無日期紀錄。")
+        else:
+            st.warning("無法載入每日快報資料。")
+
+# ------------------------------------------
+# TAB 9: 每日看盤心得
+# ------------------------------------------
+with tab4:
+    st.markdown("### 📖 每日看盤心得")
+    df_journal = load_trading_journal()
+    journal_error = False
+    
+    if not df_journal.empty:
+        if 'Date' in df_journal.columns:
+            df_journal['Date'] = pd.to_datetime(df_journal['Date'], errors='coerce').dt.strftime('%Y-%m-%d')
+            df_journal = df_journal.dropna(subset=['Date'])
+            if len(df_journal) < 1: journal_error = True
+        else: journal_error = True
+    else: journal_error = True
+
+    if journal_error:
+        st.info("請於試算表確認 `Trading_Journal` 工作表格式是否正確。")
+    else:
+        today_str = datetime.now().strftime('%Y-%m-%d')
+        now_time = datetime.now().strftime('%H:%M:%S')
+
+        existing_note = ""
+        if today_str in df_journal['Date'].values:
+            existing_note = str(df_journal.loc[df_journal['Date'] == today_str, 'Notes'].iloc[0])
+            if existing_note == 'nan': existing_note = ""
+
+        with st.form("m_journal_form"):
+            note_input = st.text_area(f"[{today_str}] 紀錄：", value=existing_note, height=150)
+            if st.form_submit_button("💾 儲存心得"):
+                with st.spinner("儲存中..."):
+                    if today_str in df_journal['Date'].values:
+                        idx = df_journal.index[df_journal['Date'] == today_str].tolist()[0]
+                        df_journal.at[idx, 'Notes'] = note_input
+                        df_journal.at[idx, 'Last_Updated'] = now_time
+                    else:
+                        new_row = pd.DataFrame([{'Date': today_str, 'Notes': note_input, 'Last_Updated': now_time}])
+                        df_journal = pd.concat([df_journal, new_row], ignore_index=True)
+                    try:
+                        df_journal = df_journal.fillna("")
+                        conn.update(worksheet="Trading_Journal", data=df_journal)
+                        st.cache_data.clear()
+                        st.success("儲存成功！")
+                        time.sleep(1)
+                        st.rerun()
+                    except Exception as e: st.error(f"寫入失敗：{e}")
+        
+        st.divider()
+        st.caption("📚 歷史回顧")
+        if not df_journal.empty:
+            df_history_show = df_journal.sort_values(by='Date', ascending=False)
+            for _, row in df_history_show.iterrows():
+                with st.expander(f"📅 {row['Date']} (最後更新: {row.get('Last_Updated', '')})"):
+                    st.write(row['Notes'])
+
+# ------------------------------------------
+# TAB 10: 管理清單
+# ------------------------------------------
+with tab5:
+    st.markdown("### ✏️ 雲端隨身記帳")
+    st.caption("⚠️ 在外部修改後，請先按上方[🔄 刷新]。編輯後請點擊空白處再儲存。")
+    
+    st.subheader("🇹🇼 台股名單")
+    if not df_tw.empty:
+        cols_tw = ['Ticker', '名稱', 'Shares', '出借', '類別', '策略']
+        df_tw = df_tw.reindex(columns=[c for c in cols_tw if c in df_tw.columns] + [c for c in df_tw.columns if c not in cols_tw])
+        
+        edited_tw = st.data_editor(df_tw, num_rows="dynamic", use_container_width=True, key="m_tw_editor")
+        if st.button("💾 儲存台股變更"):
+            with st.spinner("正在清洗並寫入..."):
+                try:
+                    clean_tw = edited_tw.copy()
+                    clean_tw['Ticker'] = clean_tw['Ticker'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+                    clean_tw['Ticker'] = clean_tw['Ticker'].apply(lambda x: x.zfill(4) if x.isdigit() and len(x) < 4 else x)
+                    clean_tw = clean_tw[~clean_tw['Ticker'].str.lower().isin(['nan', 'none', 'null', ''])]
+                    clean_tw = clean_tw.fillna("")
+                    
+                    conn.update(worksheet="TW_Portfolio", data=clean_tw)
+                    st.session_state.tw_portfolio = clean_tw
+                    st.cache_data.clear()
+                    st.success("更新成功！")
+                    time.sleep(1)
+                    st.rerun()
+                except Exception as e: st.error(f"錯誤:{e}")
+    else: st.info("名單為空。")
+            
+    st.divider()
+    
+    st.subheader("🇺🇸 美股名單")
+    if not df_us.empty:
+        cols_us = ['Ticker', '名稱', 'Shares', '複委託', '類別', '策略']
+        df_us = df_us.reindex(columns=[c for c in cols_us if c in df_us.columns] + [c for c in df_us.columns if c not in cols_us])
+        
+        edited_us = st.data_editor(df_us, num_rows="dynamic", use_container_width=True, key="m_us_editor")
+        if st.button("💾 儲存美股變更"):
+            with st.spinner("正在清洗並寫入..."):
+                try:
+                    clean_us = edited_us.copy()
+                    clean_us['Ticker'] = clean_us['Ticker'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+                    clean_us = clean_us[~clean_us['Ticker'].str.lower().isin(['nan', 'none', 'null', ''])]
+                    clean_us = clean_us.fillna("")
+                    
+                    conn.update(worksheet="US_Portfolio", data=clean_us)
+                    st.session_state.us_portfolio = clean_us
+                    st.cache_data.clear()
+                    st.success("更新成功！")
+                    time.sleep(1)
+                    st.rerun()
+                except Exception as e: st.error(f"錯誤:{e}")
+    else: st.info("名單為空。")
